@@ -526,7 +526,7 @@ export function ConnectToolsPanel({
                 <Button variant="primary" size="sm" onClick={() => void delegate()} disabled={delegateBusy || !delegatePrompt.trim() || !chosenWorkspaceId}>
                   {delegateBusy ? "Delegating…" : `Delegate to ${usableHelpers.find((h) => h.id === chosenHelperId)?.name ?? "helper"}`}
                 </Button>
-                <span className="fa-muted fa-small">Privacy checks look at the prompt first. Every build change has a checkpoint you can revert.</span>
+                <span className="fa-muted fa-small">Privacy checks look at the prompt first. Files written or edited by a build have a checkpoint you can revert. Changes made by commands do not.</span>
               </div>
             </div>
             {delegateResult && (

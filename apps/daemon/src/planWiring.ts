@@ -7,22 +7,27 @@ import { staysLocal } from "../../../packages/kernel/src/reachRun.ts";
 import type { RoutedPlan } from "@faraday/protocol";
 import { newId, nowUnix } from "@faraday/protocol";
 import { isLocalModel, mainLocalAdapter } from "@faraday/kernel";
+import { profileFor, speedOn } from "../../../packages/kernel/src/modelProfile.ts";
 import { askWithFallback } from "../../../packages/kernel/src/thinking.ts";
 import type { FaradayService } from "@faraday/kernel";
+import { finalPlanTests } from "./planTests.ts";
 import type { Workspace } from "@faraday/protocol";
 // Relative imports: the planner is not in the package index, and the worktree's node_modules resolves @faraday/kernel outside it.
 import { runAcpStep, toStepOutcome, type PermissionAnswer } from "../../../packages/kernel/src/acp/acpRunner.ts";
 import { getVerifiedAcpCommand } from "../../../packages/kernel/src/acp/commands.ts";
 import { createNodeAcpSpawner } from "../../../packages/kernel/src/acp/nodeSpawner.ts";
+import { maySendTyped } from "../../../packages/kernel/src/askWords.ts";
 import { checkOutbound, policyOf } from "../../../packages/kernel/src/fenceFloor.ts";
 import { getHelperAdapter } from "../../../packages/kernel/src/helperRegistry.ts";
 import { AnthropicAdapter, OpenAiCompatibleAdapter, envKeyLookup, providerNeedsSignIn } from "../../../packages/kernel/src/models.ts";
 import { waitForGpuTurn } from "../../../packages/kernel/src/gpuTurns.ts";
-import { helperSandbox } from "../../../packages/kernel/src/orchestrator.ts";
-import { probeSandbox } from "../../sys/src/index.ts";
+import { isShutIn } from "../../../packages/kernel/src/orchestrator.ts";
 import type { PlannerModel } from "../../../packages/kernel/src/planner/planTask.ts";
 import type { StepRunners } from "../../../packages/kernel/src/planner/planService.ts";
 import type { DispatchResult } from "../../../packages/kernel/src/planner/dispatchPlan.ts";
+
+/** How long one helper part of a plan may take; the card estimates the same. */
+const STEP_TIMEOUT_MS = 600_000;
 
 /** The workspace a session belongs to. Throws for an unknown session or workspace. */
 export function workspaceOfSession(service: FaradayService, sessionId: string): Workspace {
@@ -46,12 +51,14 @@ export function realPlannerModel(service: FaradayService, sessionId: string): Pl
     const workspace = workspaceOfSession(service, sessionId);
     const adapter = onThisComputer(service);
     await waitForGpuTurn({ configDir: service.config.configDir, adapter });
+    const own = profileFor(service.config.config.models, adapter.model);
     const response = await askWithFallback(adapter, {
       messages: [{ role: "user", content: prompt }],
       tools: [],
       workspace,
       mode: "plan",
       privateMode: true,
+      ...(speedOn(service.config.config.models, adapter.model, "helper-settings") ? { temperature: own.temperature, timeoutMs: own.replyTimeoutMs } : {}),
     });
     return response.text;
   };
@@ -62,7 +69,7 @@ export function realReadyProviders(service: FaradayService): ReadonlySet<string>
   const ready = new Set<string>();
   for (const helper of service.connections.listHelpers()) {
     const adapter = getHelperAdapter(helper.id);
-    if (!adapter || adapter.kind === "web" || adapter.blockedReason) continue;
+    if (!adapter || adapter.kind === "web" || adapter.blockedReason || !isShutIn(helper.id)) continue;
     if (helper.installed && helper.reviewProof.status === "proven") ready.add(helper.id);
   }
   const keyFor = service.gateway.deps.keyFor ?? envKeyLookup;
@@ -109,17 +116,44 @@ function acpPermissionHandler(
   };
 }
 
+/** Who a plan's text can go to: every provider of its steps that is not this computer, by the name the owner knows. */
+function recipientsOf(service: FaradayService, plan: RoutedPlan): string[] {
+  const names = new Map([...service.connections.listHelpers().map((helper) => [helper.id, helper.name] as const), ...service.config.config.models.providers.map((provider) => [provider.id, provider.label] as const)]);
+  return [...new Set((plan.steps ?? []).map((step) => step.provider).filter((id) => id !== "local"))].map((id) => names.get(id) ?? id);
+}
+
 export function realRunners(service: FaradayService): StepRunners {
   return {
-    helper: (helperId, mode, ctx) =>
-      service.subagents.delegateToHelper(helperId, ctx.prompt, workspaceOfSession(service, ctx.sessionId), ctx.sessionId, ctx.runId, mode, ctx.signal),
+    helper: async (helperId, mode, ctx) => {
+      let output = "";
+      let applied: string[] = [];
+      let skipped: string[] = [];
+      let sent = false;
+      const text = await service.subagents.delegateToHelper(helperId, ctx.prompt, workspaceOfSession(service, ctx.sessionId), ctx.sessionId, ctx.runId, mode, ctx.signal, STEP_TIMEOUT_MS, {
+        merge: true,
+        onSend: () => {
+          sent = true;
+        },
+        recipients: recipientsOf(service, ctx.plan),
+        onResult: (result) => {
+          output = result.output;
+          applied = result.appliedChanges.map((change) => change.path);
+          skipped = result.skipped;
+        },
+      }).catch((error: unknown) => {
+        // Refused before the text left: nothing of the provider's allowance was used.
+        if (!sent && error instanceof Error) Object.assign(error, { notSent: true });
+        throw error;
+      });
+      return { text, output, applied, skipped };
+    },
     hosted: async (providerId, ctx) => {
       const provider = service.config.config.models.providers.find((p) => p.id === providerId);
       if (!provider) return null;
       const workspace = workspaceOfSession(service, ctx.sessionId);
       // The chat is asked again here: it can have seen the owner's files since the plan was made.
       const seen = staysLocal(service.store, ctx.sessionId);
-      if (ctx.plan.private || workspace.private || seen) {
+      if (ctx.plan.private || ctx.step.private || workspace.private || seen) {
         return {
           ok: false,
           kind: "error",
@@ -138,6 +172,7 @@ export function realRunners(service: FaradayService): StepRunners {
       const fence = checkOutbound(policyOf(service.config.config.privacy), {
         text: ctx.prompt,
         privateProject: workspace.private,
+        work: true,
       });
       if (fence.blocked) {
         return {
@@ -147,6 +182,8 @@ export function realRunners(service: FaradayService): StepRunners {
           actual: { requests: 0, tokensIn: 0, tokensOut: 0, usd: 0 },
         };
       }
+      const kept = await maySendTyped(service.runControl, { policy: policyOf(service.config.config.privacy), text: ctx.plan.task, to: recipientsOf(service, ctx.plan), sessionId: ctx.sessionId, runId: ctx.runId, canAsk: true });
+      if (kept) return { ok: false, kind: "error", detail: kept, actual: { requests: 0, tokensIn: 0, tokensOut: 0, usd: 0 } };
       const keyFor = service.gateway.deps.keyFor ?? envKeyLookup;
       const model = ctx.step.model && ctx.step.model !== "*" ? ctx.step.model : provider.model;
       const adapter = provider.kind === "anthropic"
@@ -185,6 +222,7 @@ export function realRunners(service: FaradayService): StepRunners {
       const fence = checkOutbound(policyOf(service.config.config.privacy), {
         text: ctx.prompt,
         privateProject: workspace.private,
+        work: true,
       });
       if (fence.blocked) {
         return {
@@ -207,7 +245,7 @@ export function realRunners(service: FaradayService): StepRunners {
       if (ctx.signal?.aborted) throw new Error("cancelled by owner");
       const role = ctx.step.kind === "review" ? "review" : ctx.step.kind === "plan" ? "plan" : "explore";
       const workspace = workspaceOfSession(service, ctx.sessionId);
-      const text = await service.subagents.runSubagent(workspace, ctx.sessionId, ctx.runId, true, onThisComputer(service), ctx.prompt, role);
+      const text = await service.subagents.runSubagent(workspace, ctx.sessionId, ctx.runId, true, onThisComputer(service), ctx.prompt, role, !(ctx.plan.private || ctx.step.private));
       if (ctx.signal?.aborted) throw new Error("cancelled by owner");
       return text;
     },
@@ -231,11 +269,14 @@ export function realRunners(service: FaradayService): StepRunners {
     },
     endRun: (runId: string, result: DispatchResult) => {
       const ok = result.status === "ran";
+      const stopped = result.reason === "cancelled by owner";
       service.store.updateRun(runId, ok
         ? { status: "done", finishedAt: nowUnix() }
-        : { status: "failed", error: runSummary(result), finishedAt: nowUnix() });
+        : { status: stopped ? "cancelled" : "failed", error: runSummary(result), finishedAt: nowUnix() });
       service.audit("plan.finished", `Plan run ${runSummary(result)}`, { runId, data: { status: result.status } });
     },
+    finalTests: (plan: RoutedPlan, sessionId: string, runId: string) => finalPlanTests(service, plan, sessionId, runId),
     autonomyStopped: () => service.autonomyState().stopped,
+    runStopped: (runId: string) => service.runControl.runCancellation(runId).controller.signal.aborted,
   };
 }

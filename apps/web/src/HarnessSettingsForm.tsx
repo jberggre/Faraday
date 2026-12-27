@@ -57,7 +57,7 @@ const FIELDS: FieldDef[] = [
   { key: "defaultRoute", label: "Default route", help: "Which model route new runs start on.", kind: "choice" },
   { key: "defaultAccess", label: "Default access", help: "How much runs may do without asking.", kind: "choice" },
   { key: "maxSteps", label: "Max steps per turn", help: "Tool steps one turn may take.", kind: "number" },
-  { key: "turnTimeoutMs", label: "Turn timeout", help: "Stops a turn that runs too long.", kind: "number", unit: "min" },
+  { key: "turnTimeoutMs", label: "Turn timeout", help: "Stops a turn that runs too long. A very long reply needs this and the Timeout on the Connect page raised.", kind: "number", unit: "min" },
   { key: "checkinSeconds", label: "Progress report interval", help: "How often long runs report progress back to you.", kind: "number", unit: "s" },
   { key: "missionMaxTurns", label: "Max steps per mission", help: "Turns allowed for one mission.", kind: "number" },
   { key: "missionMaxMinutes", label: "Mission max minutes", help: "Minutes allowed for one mission.", kind: "number", unit: "min" },
@@ -68,6 +68,7 @@ const FIELDS: FieldDef[] = [
   { key: "skillAutoLoad", label: "Load skills automatically", help: "Add matching active skills to the agent's memory on its own.", kind: "toggle" },
   { key: "notifications", label: "Notifications", help: "Desktop notices when Faraday needs you, has a suggestion, or finishes a long or scheduled job.", kind: "toggle" },
   { key: "safetyCopy", label: "Daily safety copy", help: "Keeps a copy of chats and settings for the last five days, inside Faraday's data folder.", kind: "toggle" },
+  { key: "updateCheck", label: "Look for new versions", help: "Asks GitHub once a day whether a newer Faraday has been published. Nothing about you is sent. Nothing is installed until you press the button.", kind: "toggle" },
 ];
 
 // The daemon stores the turn timeout in ms; the form shows and edits minutes.

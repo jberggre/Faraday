@@ -177,12 +177,27 @@
     },
     {
       "method": "GET",
+      "path": "/api/mail",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
       "path": "/api/mcp/servers",
       "authRequired": true
     },
     {
       "method": "GET",
       "path": "/api/models/local",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/phone-access",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/phone/me",
       "authRequired": true
     },
     {
@@ -232,7 +247,17 @@
     },
     {
       "method": "GET",
+      "path": "/api/update",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
       "path": "/api/workspaces/:param/:param",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/workspaces/:param/commands",
       "authRequired": true
     },
     {
@@ -472,6 +497,16 @@
     },
     {
       "method": "POST",
+      "path": "/api/mail/connect",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/mail/disconnect",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
       "path": "/api/mcp/servers",
       "authRequired": true
     },
@@ -557,6 +592,16 @@
     },
     {
       "method": "POST",
+      "path": "/api/phone-access/code",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/phone/pair",
+      "authRequired": false
+    },
+    {
+      "method": "POST",
       "path": "/api/pictures/workflow",
       "authRequired": true
     },
@@ -578,6 +623,11 @@
     {
       "method": "POST",
       "path": "/api/plans/:param/reject",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/plans/:param/retry",
       "authRequired": true
     },
     {
@@ -613,6 +663,11 @@
     {
       "method": "POST",
       "path": "/api/runners/:param/:param",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/runs/:param/add",
       "authRequired": true
     },
     {
@@ -712,6 +767,11 @@
     },
     {
       "method": "POST",
+      "path": "/api/suggestions/:param/undo",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
       "path": "/api/suggestions/:param/use",
       "authRequired": true
     },
@@ -737,7 +797,42 @@
     },
     {
       "method": "POST",
+      "path": "/api/update/cancel",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/update/check",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/update/install",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/watches",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/watches/:param/check",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
       "path": "/api/workspaces",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/workspaces/:param/commands",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/workspaces/:param/commands/allow",
       "authRequired": true
     },
     {
@@ -763,6 +858,11 @@
     {
       "method": "PUT",
       "path": "/api/models/local",
+      "authRequired": true
+    },
+    {
+      "method": "PUT",
+      "path": "/api/phone-access",
       "authRequired": true
     },
     {

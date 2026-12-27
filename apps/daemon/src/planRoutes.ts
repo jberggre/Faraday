@@ -1,8 +1,8 @@
 // Plan routes: make a plan from a task, read it, change or remove a step, approve (which starts the
 // run) and cancel. The server calls these only after the token check. They answer 404 "plans are off"
-// unless FARADAY_PLANS=1, read on every request, so nothing changes for the owner by default.
+// unless FARADAY_PLANS=1, read on every request. Nothing runs until the owner approves a plan.
 // The plan service is built lazily, once per FaradayService, on the ledger file in the data folder.
-import { isPersonalChat } from "../../../packages/kernel/src/reachRun.ts";
+import { staysLocal } from "../../../packages/kernel/src/reachRun.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { FaradayService } from "@faraday/kernel";
 import type { RoutedPlan } from "@faraday/protocol";
@@ -55,7 +55,7 @@ export function closePlans(service: FaradayService): void {
   cached.db.close();
 }
 
-/** Returns true when FARADAY_PLANS=1 is set on the daemon process. */
+/** Plans are off unless the daemon process has FARADAY_PLANS=1. */
 export function isPlansEnabled(): boolean {
   return process.env.FARADAY_PLANS === "1";
 }
@@ -122,6 +122,7 @@ export async function routePlans(
       return view === null ? fail(404, `no plan ${id}`) : ok(view.plan, view.lastRun);
     }
     if (method === "POST" && action === "approve" && stepId === undefined) return ok(plans.approve(id, now).plan);
+    if (method === "POST" && action === "retry" && stepId === undefined) return ok(plans.retry(id, now));
     if (method === "POST" && (action === "reject" || action === "cancel") && stepId === undefined) return ok(plans.reject(id));
     if (action === "steps" && stepId !== undefined) {
       if (method === "DELETE") return ok(plans.removeStep(id, stepId));
@@ -149,7 +150,7 @@ async function create(service: FaradayService, plans: PlanService, body: Body, n
   try {
     const workspace = workspaceOfSession(service, sessionId);
     // A chat that holds the owner's own files or a private plugin's results is planned on this computer too.
-    chatPrivate = workspace.private || service.runDefaults().route === "private" || isPersonalChat(service.store, sessionId);
+    chatPrivate = workspace.private || service.runDefaults().route === "private" || staysLocal(service.store, sessionId);
   } catch (error) {
     return fail(400, error instanceof Error ? error.message : String(error));
   }

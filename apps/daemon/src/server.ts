@@ -1,15 +1,15 @@
 // faradayd: local HTTP API, event stream and static UI for one owner.
 // Binds to loopback only. Every API call needs the local token.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { extname, join, normalize, resolve } from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FULL_ACCESS_PHRASE, isAccessMode, isRouteName, isRunMode } from "@faraday/protocol";
 import type { AccessMode, RouteName, RunMode, RunRequest } from "@faraday/protocol";
-import { FaradayService, NO_MODEL_MESSAGE, RequestError, checkOutbound, closeShadowLedger, fenceCanaryResults, handoffOffer, startHandoff, policyOf, sweepBenchTempDirs } from "@faraday/kernel";
+import { FaradayService, noModelMessage, RequestError, checkOutbound, closeShadowLedger, fenceCanaryResults, handoffOffer, startHandoff, policyOf, sweepBenchTempDirs, listProjectCommands, allowProjectCommand, saveProjectCommand } from "@faraday/kernel";
 import type { McpSpawn } from "@faraday/kernel";
 import { entryCodes } from "./entryCodes.ts";
 import { BROWSER_MARK } from "../../../packages/kernel/src/webBrowser/session.ts";
@@ -19,15 +19,21 @@ import { routeLink } from "./linkRoutes.ts";
 import { routeMcp } from "./mcpRoutes.ts";
 import { routeProviders } from "./providerRoutes.ts";
 import { ledgerService, routeLedger } from "./ledgerRoutes.ts";
+import { routeUpdate } from "./updateRoutes.ts";
 import { refuseAttachments, routeAttachments, whoAnswers } from "./attachmentRoutes.ts";
 import { removeAttachment, sessionAttachments } from "../../../packages/kernel/src/attachments.ts";
 import { closePlans, latestPlanIdForSession, routePlans, type PlanRouteOptions } from "./planRoutes.ts";
 import { closeSuggestions, routeSuggestions, startSuggestions } from "./suggestionRoutes.ts";
+import { routeMail } from "./mailRoutes.ts";
+import type { ServiceOptions } from "../../../packages/kernel/src/serviceTypes.ts";
 import { pictureFileBytes, renderingFor, routePictures } from "./pictureRoutes.ts";
 import { deletePrivateChat } from "./chatDelete.ts";
 import { attachUsageLearning, detachUsageLearning } from "./usageWiring.ts";
 import { closeDesktop, routeDesktop, type DesktopRouteOptions } from "./desktopRoutes.ts";
 import { daemonMcpSpawn } from "./mcpSpawn.ts";
+import { isRemoteRequest, refuseRemote, tailscaleLogin, type ReadTailscale } from "./phoneAccess.ts";
+import { createPhoneDesk } from "./phoneRoutes.ts";
+import { changeCopies } from "./safetyCopy.ts";
 
 export function formatHttpOrigin(host: string, port: number): string {
   const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -42,15 +48,21 @@ export interface ServerOptions {
   seedSample?: boolean;
   workDir?: string;
   startScheduler?: boolean;
+  /** Nothing looks around by itself. Used to try a new version on a copy of the data. */
+  quiet?: boolean;
   webDist?: string;
   /** Allow starting even if control.json points to another live PID. Defaults to false. */
   allowSharedDataDir?: boolean;
+  /** Where mail sign-ins are kept. Defaults to the system keyring; tests inject a stand-in. */
+  keyring?: ServiceOptions["keyring"];
   /** Starts MCP servers. Defaults to the sandboxed spawn; tests inject a fake. */
   mcpSpawn?: McpSpawn;
   /** Plan routes' model, runners and clock. Defaults to the real ones; tests inject fakes. */
   plans?: PlanRouteOptions;
   /** Virtual desktop spawner, watchdog and clock. Defaults to the real ones; tests inject fakes. */
   desktop?: DesktopRouteOptions;
+  /** Reads Tailscale's state for the phone page. Tests inject a fake. */
+  tailscale?: ReadTailscale;
 }
 
 export interface FaradayServer {
@@ -134,16 +146,21 @@ function parsePort(value: string | null): number | undefined {
 const NO_KEY = "Faraday could not tell which program is asking, so it did not hand out its key. Do this in your own browser on this computer, or stop background programs and plugins first.";
 
 // The page carries no key: a browser is let in with a one-time code (see entryCodes.ts).
-function sendPage(res: ServerResponse, file: string, port: number): void {
-  const html = readFileSync(file, "utf8").replace("</head>", `<script>window.__FARADAY_PORT__=${port};</script></head>`);
+function sendPage(res: ServerResponse, file: string): void {
+  const html = readFileSync(file, "utf8");
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
-    "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'",
+    "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'",
   });
   res.end(html);
+}
+/** Compared in the same time however much of it is right. */
+function sameKey(supplied: string | undefined, key: string): boolean {
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  return supplied !== undefined && timingSafeEqual(digest(supplied), digest(key));
 }
 const LOOPBACK_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
 
@@ -163,13 +180,6 @@ export function parseAllowedHosts(raw: string | undefined): Set<string> {
     if (hostOnly && !hostOnly.includes("*")) hosts.add(hostOnly);
   }
   return hosts;
-}
-
-function isAllowedHost(value: string | undefined, allowedHosts: Set<string>): boolean {
-  if (isLoopbackHost(value)) return true;
-  if (typeof value !== "string" || allowedHosts.size === 0) return false;
-  const hostOnly = value.trim().toLowerCase().replace(/:\d{1,5}$/, "");
-  return allowedHosts.has(hostOnly);
 }
 
 /** True when the path is exactly as sent: no doubled or back slashes, dot segments or hidden separators, and in the API no slash at the end. */
@@ -245,6 +255,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
     workDir: options.workDir,
     startScheduler: options.startScheduler,
     recoverInterrupted: true,
+    keyring: options.keyring,
     mcpSpawn: options.mcpSpawn ?? daemonMcpSpawn,
   });
   await service.init();
@@ -258,14 +269,18 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
   let actualPort = port;
   const allowedHosts = parseAllowedHosts(process.env.FARADAY_ALLOWED_HOSTS);
   const codes = entryCodes();
+  const phone = createPhoneDesk(service, { read: options.tailscale });
   const entryLink = (code = codes.issue()): string => `http://${host.includes(":") ? `[${host}]` : host}:${actualPort}/#enter=${code}`;
 
   const requestListener = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       if (!req.url) return sendError(res, 400, "Missing URL.");
       if (!req.method) return sendError(res, 400, "Missing method.");
-      // DNS rebinding guard: a page on another domain can reach 127.0.0.1, but it cannot send a loopback or allowlisted Host.
-      if (!isAllowedHost(req.headers.host, allowedHosts)) return sendError(res, 403, "Host not allowed. Open the local URL printed by the daemon.");
+      // Anything that is not a program here asking for the local address is remote: it needs phone access on, the right
+      // name and a Tailscale login. This also guards against DNS rebinding, which cannot send a loopback Host.
+      const remote = isRemoteRequest(req);
+      const refused = remote ? refuseRemote(service, req, allowedHosts) : null;
+      if (refused) return sendError(res, 403, refused);
       // browser_check renders pages for a model, so it gets nothing of Faraday's own, not even to look at.
       if (req.headers["user-agent"]?.includes(BROWSER_CHECK_AGENT)) return sendError(res, 403, "The page checker cannot open Faraday itself.");
       if (req.headers[BROWSER_MARK] !== undefined) return sendError(res, 403, "Faraday's browser cannot open Faraday itself.");
@@ -273,6 +288,9 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
       const path = url.pathname;
       // One reading of the address for every check and every route below. Anything that could be read two ways stops here.
       if (!isPlainTarget(req.url, path)) return sendError(res, 400, "Bad path.");
+
+      // A setting changed from the command line applies here too, instead of being written over.
+      if (path.startsWith("/api/") && service.config.refresh()) service.gateway.invalidateLocalProbe();
 
       // Static UI and root
       if (!path.startsWith("/api/")) {
@@ -288,19 +306,19 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
           return;
         }
         const full = resolve(webDist, safeRel);
-        if (!full.startsWith(resolve(webDist)) || !existsSync(full) || !statSync(full).isFile()) {
+        if (!full.startsWith(resolve(webDist) + sep) || !existsSync(full) || !statSync(full).isFile()) {
           // SPA fallback to index for non-asset paths
           if (!extname(rel)) {
             const index = join(webDist, "index.html");
-            if (existsSync(index)) return sendPage(res, index, actualPort);
+            if (existsSync(index)) return sendPage(res, index);
             res.writeHead(503, { "content-type": "text/plain; charset=utf-8" });
-            res.end("Faraday UI is not built. Run: cd v2 && npm run build:web\nOr use the faraday launcher, which builds it when missing.\n");
+            res.end("Faraday UI is not built. Run: npm run build:web\nOr use the faraday launcher, which builds it when missing.\n");
             return;
           }
           sendError(res, 404, "Not found.");
           return;
         }
-        if (full === join(webDist, "index.html")) return sendPage(res, full, actualPort);
+        if (full === join(webDist, "index.html")) return sendPage(res, full);
         res.writeHead(200, {
           "content-type": contentType(full),
           "cache-control": "no-store",
@@ -313,27 +331,51 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
 
       // Trading a one-time code for the key. The caller check is a second lock, for a code that leaked.
       if (path === "/api/enter" && req.method === "POST") {
+        if (remote) return sendError(res, 403, "Another device is paired under Connect on the computer, not with this code.");
         if (!mayHaveKey(req.socket)) return sendError(res, 403, NO_KEY);
         const { code } = await readJsonBody(req);
         if (typeof code !== "string" || !codes.redeem(code)) return sendError(res, 401, "That code is wrong, used or too old. Run faraday open for a new one.");
         return sendJson(res, 200, { ok: true, key: token });
       }
 
+      if (path === "/api/phone/pair" && req.method === "POST") {
+        const out = phone.pair(await readJsonBody(req), remote ? tailscaleLogin(req) : "");
+        return sendJson(res, out.status, out.body);
+      }
+
       // API auth
       const header = req.headers.authorization;
       const bearer = typeof header === "string" && header.startsWith("Bearer ") ? header.slice(7) : undefined;
-      const queryToken = url.searchParams.get("token") ?? undefined;
+      // From another device the key travels in the header only, never in an address that might be logged.
+      // Only the event stream takes the key in the address, where it can end up in logs.
+      const queryToken = remote || path !== "/api/events" ? undefined : (url.searchParams.get("token") ?? undefined);
       const supplied = bearer ?? queryToken ?? (typeof req.headers["x-faraday-token"] === "string" ? req.headers["x-faraday-token"] : undefined);
       // The OpenRouter sign-in callback comes from the browser without the token; its one-time state is the check.
-      const openRouterCallback = req.method === "GET" && path === "/api/providers/openrouter/oauth/callback";
-      const validDevice = supplied ? service.registry.verifyDeviceToken(supplied) : null;
-      if (supplied !== token && !validDevice && !openRouterCallback) {
+      const openRouterCallback = !remote && req.method === "GET" && path === "/api/providers/openrouter/oauth/callback";
+      // This computer's own key is never accepted from another device.
+      const isOwner = !remote && sameKey(supplied, token);
+      let paired = supplied && !isOwner ? service.registry.verifyDeviceToken(supplied) : null;
+      if (paired && remote && paired.login && paired.login !== tailscaleLogin(req)) paired = null;
+      if (!isOwner && !paired && !openRouterCallback) {
         sendError(res, 401, "Missing or wrong local token. To let a browser in, run: faraday open");
         return;
       }
 
+      // A paired device gets the phone routes and nothing else.
+      if (paired) return await phone.serve(req, res, path, paired.id, readJsonBody, sendJson);
+
+      if (path === "/api/phone/me" && req.method === "GET") return sendJson(res, 200, { ok: true, role: "owner" });
+      if (
+        (req.method === "GET" && path === "/api/phone-access") ||
+        (req.method === "PUT" && path === "/api/phone-access") ||
+        (req.method === "POST" && path === "/api/phone-access/code")
+      ) {
+        const out = await phone.owner(req.method, path, req.method === "GET" ? {} : await readJsonBody(req), actualPort);
+        return out ? sendJson(res, out.status, out.body) : sendError(res, 404, `No route for ${req.method} ${path}.`);
+      }
+
       if (path === "/api/enter/code" && req.method === "POST") {
-        if (supplied !== token) return sendError(res, 403, "Only this computer can let a new browser in.");
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can let a new browser in.");
         const code = codes.issue();
         return sendJson(res, 200, { ok: true, code, link: entryLink(code) });
       }
@@ -354,7 +396,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         for (const event of recent) res.write(`data: ${JSON.stringify(event)}\n\n`);
         // A revoked key must stop hearing things too, also when the command line did the revoking.
         const revoked = () => {
-          if (supplied === token || service.registry.verifyDeviceToken(supplied ?? "")) return false;
+          if (sameKey(supplied, token) || service.registry.verifyDeviceToken(supplied ?? "")) return false;
           res.end();
           return true;
         };
@@ -444,8 +486,8 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         return;
       }
       // Choosing a workflow, allowing its nodes and the picture settings are for this computer's own key, not a paired device's.
-      if (parts[1] === "pictures" && method === "POST" && parts[2] === "workflow" && supplied !== token) return sendError(res, 403, "Only this computer can change the picture workflow.");
-      if (parts[1] === "pictures" && method !== "GET" && parts[2] === "settings" && supplied !== token) return sendError(res, 403, "Only this computer can change the picture settings.");
+      if (parts[1] === "pictures" && method === "POST" && parts[2] === "workflow" && !sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change the picture workflow.");
+      if (parts[1] === "pictures" && method !== "GET" && parts[2] === "settings" && !sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change the picture settings.");
       if (parts[1] === "pictures" && ((method === "GET" && parts[2] === "status") || (method === "POST" && (parts[2] === "settings" || parts[2] === "stop" || parts[2] === "make" || parts[2] === "workflow" || parts[2] === "test")))) {
         const out = await routePictures(service, method, parts, method === "POST" ? (await readJsonBody(req)) as Record<string, unknown> : {});
         if (out) sendJson(res, out.status, out.body);
@@ -465,11 +507,24 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "discard" && !parts[4]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "later" && !parts[4]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "never" && !parts[4]) ||
+        (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "undo" && !parts[4]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "use" && !parts[4])
       ) {
         const out = await routeSuggestions(service, method, parts, method === "POST" ? await readJsonBody(req) : {});
         if (out) sendJson(res, out.status, out.body);
         else sendError(res, 404, `No route for ${method} ${path}.`);
+        return;
+      }
+      // Update routes. Only this computer's own key may look or start one: not a paired device, a model or a page.
+      if (
+        (method === "GET" && path === "/api/update") ||
+        (method === "POST" && path === "/api/update/check") ||
+        (method === "POST" && path === "/api/update/install") ||
+        (method === "POST" && path === "/api/update/cancel")
+      ) {
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can update Faraday.");
+        const out = await routeUpdate(service, method, path, method === "POST" ? await readJsonBody(req) : {});
+        sendJson(res, out.status, out.body);
         return;
       }
       // Plan routes, one check per route so the route snapshot lists each one.
@@ -480,6 +535,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         (method === "POST" && parts[1] === "plans" && parts[2] && parts[3] === "steps" && parts[4] && !parts[5]) ||
         (method === "DELETE" && parts[1] === "plans" && parts[2] && parts[3] === "steps" && parts[4] && !parts[5]) ||
         (method === "POST" && parts[1] === "plans" && parts[2] && parts[3] === "reject" && !parts[4]) ||
+        (method === "POST" && parts[1] === "plans" && parts[2] && parts[3] === "retry" && !parts[4]) ||
         (method === "POST" && parts[1] === "plans" && parts[2] && parts[3] === "cancel" && !parts[4])
       ) {
         const out = await routePlans(service, method, parts, await readJsonBody(req), options.plans);
@@ -512,7 +568,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
       // The link button installs programs and opens sign-in windows, so only the owner's own browser may press it: not a
       // paired device, and nothing Faraday started. No model tool leads here.
       if (parts[1] === "link") {
-        if (method === "POST" && (supplied !== token || !mayHaveKey(req.socket))) return sendError(res, 403, "Only this computer can link these.");
+        if (method === "POST" && (!sameKey(supplied, token) || !mayHaveKey(req.socket))) return sendError(res, 403, "Only this computer can link these.");
         try {
           const out = routeLink(service, method, parts, method === "POST" ? await readJsonBody(req) : {});
           if (out) return sendJson(res, 200, out);
@@ -556,6 +612,31 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         sendJson(res, 200, workspace);
         return;
       }
+      // Saved /commands of a project. For the computer only: phones have their own routes and get no commands.
+      if (parts[1] === "workspaces" && parts[2] && parts[3] === "commands" && !parts[4] && method === "GET") {
+        const workspace = service.store.getWorkspace(parts[2]);
+        if (!workspace) return sendError(res, 404, "Workspace not found.");
+        return sendJson(res, 200, { commands: listProjectCommands(workspace.path, join(service.config.dataDir, "project-rules.json")) });
+      }
+      if (parts[1] === "workspaces" && parts[2] && parts[3] === "commands" && !parts[4] && method === "POST") {
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change the commands.");
+        const workspace = service.store.getWorkspace(parts[2]);
+        if (!workspace) return sendError(res, 404, "Workspace not found.");
+        const body = await readJsonBody(req);
+        saveProjectCommand(workspace.path, join(service.config.dataDir, "project-rules.json"), String(body.name ?? ""), String(body.text ?? ""), body.replace === true);
+        service.audit("command.saved", `Saved the command /${String(body.name ?? "")} in ${workspace.name}`, {});
+        return sendJson(res, 200, { ok: true });
+      }
+      if (parts[1] === "workspaces" && parts[2] && parts[3] === "commands" && parts[4] === "allow" && method === "POST") {
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change the commands.");
+        const workspace = service.store.getWorkspace(parts[2]);
+        if (!workspace) return sendError(res, 404, "Workspace not found.");
+        const body = await readJsonBody(req);
+        allowProjectCommand(workspace.path, join(service.config.dataDir, "project-rules.json"), String(body.name ?? ""), String(body.sha256 ?? ""));
+        service.audit("command.allowed", `Allowed the command /${String(body.name ?? "")} in ${workspace.name}`, {});
+        return sendJson(res, 200, { ok: true });
+      }
+
       // Owner terminal: sandboxed only. Refused with 503 when bubblewrap is not proven.
       if (parts[1] === "workspaces" && parts[2] && parts[3] === "terminal" && !parts[4] && method === "POST") {
         const body = await readJsonBody(req);
@@ -655,8 +736,9 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
       }
       if (parts[1] === "sessions" && parts[2] && !parts[3] && method === "PATCH") {
         const body = await readJsonBody(req);
+        if (typeof body.title !== "string") return sendError(res, 400, "A title must be text.");
         try {
-          sendJson(res, 200, service.sessions.renameSession(parts[2], String(body.title ?? "")));
+          sendJson(res, 200, service.sessions.renameSession(parts[2], body.title));
         } catch (error) {
           return sendError(res, 400, error instanceof Error ? error.message : String(error));
         }
@@ -680,6 +762,8 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         const body = await readJsonBody(req);
         const session = service.sessions.getSession(parts[2]);
         if (!session) return sendError(res, 404, "Session not found.");
+        if (body.access !== undefined && !isAccessMode(body.access)) return sendError(res, 400, "Unknown access level.");
+        if (body.route !== undefined && !isRouteName(body.route)) return sendError(res, 400, "Unknown route.");
         const access = service.runDefaults({ access: isAccessMode(body.access) ? (body.access as AccessMode) : undefined }).access;
         if (access === "full" && body.confirmFull !== FULL_ACCESS_PHRASE) {
           return sendError(res, 400, `Type exactly "${FULL_ACCESS_PHRASE}" to use Full access.`);
@@ -693,11 +777,12 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
           skills: Array.isArray(body.skills) ? (body.skills as string[]) : undefined,
           allowDemo: body.allowDemo === true,
           attachments: Array.isArray(body.attachments) ? body.attachments.filter((id): id is string => typeof id === "string") : undefined,
+          commands: true,
         };
         // Asked before the message is stored, so choosing a model first leaves no failed run behind.
         const route = service.runDefaults({ route: request.route }).route;
         const inPrivate = route === "private" || service.store.getWorkspace(session.workspaceId)?.private === true;
-        if (request.text.trim() && !service.setup.benchRunning() && service.gateway.isUnaskedDemo(await service.gateway.resolve(route, inPrivate), request.allowDemo)) return sendError(res, 409, NO_MODEL_MESSAGE);
+        if (request.text.trim() && !service.setup.benchRunning() && service.gateway.isUnaskedDemo(await service.gateway.resolve(route, inPrivate), request.allowDemo)) return sendError(res, 409, noModelMessage(service.config.config.models, inPrivate));
         const refused = request.attachments?.length ? await refuseAttachments(service, session, request) : null;
         if (refused) return sendError(res, refused.status, refused.message);
         const handle = service.runControl.startTurn(session.id, request);
@@ -723,6 +808,11 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         sendJson(res, 200, { ok: true, runId: parts[2] });
         return;
       }
+      if (parts[1] === "runs" && parts[2] && parts[3] === "add" && method === "POST") {
+        const body = await readJsonBody(req);
+        sendJson(res, 202, service.runControl.addToRun(parts[2], String(body.text ?? "")));
+        return;
+      }
       if (parts[1] === "runs" && parts[2] && parts[3] === "revert" && method === "POST") {
         const body = await readJsonBody(req);
         const result = service.runControl.revertRun(parts[2], { force: body.force === true });
@@ -730,11 +820,28 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         return;
       }
 
+      // Mail and calendar are for the owner at this computer, not for a paired device.
+      if (path === "/api/mail" || path === "/api/mail/connect" || path === "/api/mail/disconnect") {
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can see or change the mail connection.");
+        if (method === "GET" && path === "/api/mail") {
+          const out = await routeMail(service, method, undefined, {});
+          return sendJson(res, out!.status, out!.body);
+        }
+        if (method === "POST" && path === "/api/mail/connect") {
+          const out = await routeMail(service, method, "connect", (await readJsonBody(req)) as Record<string, unknown>);
+          return sendJson(res, out!.status, out!.body);
+        }
+        if (method === "POST" && path === "/api/mail/disconnect") {
+          const out = await routeMail(service, method, "disconnect", {});
+          return sendJson(res, out!.status, out!.body);
+        }
+      }
+
       // Preferences, privacy and routes
       // The browser's switches and window belong to the owner at this computer, not to a paired device.
       if (path === "/api/browser" || path === "/api/browser/open") {
         if (method === "GET" && path === "/api/browser") return sendJson(res, 200, { ok: true, browser: service.browser.status() });
-        if (supplied !== token) return sendError(res, 403, "Only this computer can change the browser.");
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change the browser.");
         if (method === "PUT" && path === "/api/browser") {
           const body = await readJsonBody(req);
           const patch: { enabled?: boolean; preview?: boolean } = {};
@@ -803,6 +910,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         if (typeof body.fastEngine === "object" && body.fastEngine !== null) patch.fastEngine = body.fastEngine;
         if (typeof body.localContextWindow === "number") patch.localContextWindow = body.localContextWindow;
         if (typeof body.localTimeoutMs === "number") patch.localTimeoutMs = body.localTimeoutMs;
+        if (typeof body.profiles === "object" && body.profiles !== null) patch.profiles = body.profiles;
         sendJson(res, 200, await service.connections.setLocalModel(patch));
         return;
       }
@@ -908,6 +1016,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
           helperId: parts[2],
           prompt: String(body.prompt ?? ""),
           mode: typeof body.mode === "string" ? body.mode : undefined,
+          canAsk: true,
         });
         sendJson(res, 200, result);
         return;
@@ -946,7 +1055,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
       }
       // Sharing a fact with online models is for this computer's own key, not a paired device's.
       if (parts[1] === "facts" && parts[2] && method === "PATCH") {
-        if (supplied !== token) return sendError(res, 403, "Only this computer can change what online models are given.");
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change what online models are given.");
         const shared = (await readJsonBody(req)).shared;
         if (typeof shared !== "boolean") return sendError(res, 400, '"shared" must be true or false.');
         const fact = service.shareFact(parts[2], shared);
@@ -955,7 +1064,10 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         return;
       }
       if (parts[1] === "facts" && parts[2] && method === "DELETE") {
-        sendJson(res, 200, { ok: service.deleteFact(parts[2]) });
+        const ok = service.deleteFact(parts[2]);
+        // Out of the safety copies too, so putting one back does not bring it back.
+        if (ok) changeCopies(service.dataDir, (store) => store.deleteFact(parts[2]));
+        sendJson(res, 200, { ok });
         return;
       }
       if (method === "POST" && path === "/api/memory/export") {
@@ -970,7 +1082,9 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         return;
       }
       if (parts[1] === "knowledge" && parts[2] && method === "DELETE") {
-        sendJson(res, 200, { ok: service.deleteKnowledge(parts[2]) });
+        const ok = service.deleteKnowledge(parts[2]);
+        if (ok) changeCopies(service.dataDir, (store) => store.deleteKnowledge(parts[2]));
+        sendJson(res, 200, { ok });
         return;
       }
 
@@ -1029,6 +1143,28 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
           mode: isRunMode(body.mode) ? (body.mode as RunMode) : undefined,
         });
         sendJson(res, 200, job);
+        return;
+      }
+      if (method === "POST" && path === "/api/watches") {
+        const body = await readJsonBody(req);
+        const str = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+        sendJson(res, 200, service.scheduler.createWatch({
+          type: str(body.type) as never,
+          target: str(body.target) ?? "",
+          contains: str(body.contains),
+          when: body.when === "fails" || body.when === "finishes" ? body.when : undefined,
+          action: body.action === "task" ? "task" : "notify",
+          text: str(body.text),
+          everyMinutes: typeof body.everyMinutes === "number" ? body.everyMinutes : undefined,
+          workspaceId: str(body.workspaceId),
+          access: body.access === "auto" ? "auto" : "ask",
+          mode: isRunMode(body.mode) ? (body.mode as RunMode) : undefined,
+        }));
+        return;
+      }
+      if (parts[1] === "watches" && parts[2] && parts[3] === "check" && method === "POST") {
+        await service.scheduler.checkWatch(parts[2]);
+        sendJson(res, 200, service.store.getJob(parts[2]) ?? null);
         return;
       }
       if (parts[1] === "jobs" && parts[2] && method === "PATCH") {
@@ -1246,7 +1382,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         return;
       }
       // Or a paired device could make itself a second key and outlive its own removal.
-      if (parts[1] === "devices" && method !== "GET" && supplied !== token) return sendError(res, 403, "Only this computer can pair or revoke devices.");
+      if (parts[1] === "devices" && method !== "GET" && !sameKey(supplied, token)) return sendError(res, 403, "Only this computer can pair or revoke devices.");
       if (method === "POST" && path === "/api/devices/pair") {
         const body = await readJsonBody(req);
         const kind = body.kind === "phone" || body.kind === "node" || body.kind === "ide" || body.kind === "browser" ? body.kind : "phone";
@@ -1254,7 +1390,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         return;
       }
       if (parts[1] === "devices" && parts[2] && parts[3] === "revoke" && method === "POST") {
-        sendJson(res, 200, service.registry.revokeDevice(parts[2]));
+        sendJson(res, 200, phone.revoke(parts[2]));
         return;
       }
 
@@ -1305,7 +1441,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
     });
   });
   // Proactive help: looks around a few times a day with the local model. It honors the STOP switch on every step.
-  startSuggestions(service);
+  if (!options.quiet) startSuggestions(service);
   const url = `http://${host}:${actualPort}/`;
   writeFileSync(
     join(dataDir, "control.json"),
@@ -1330,6 +1466,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         });
         // The page reconnects by itself once Faraday is back.
         for (const stream of liveStreams) stream.end(() => stream.req.socket.destroy());
+        phone.closeAll();
       });
       // Windows are stopped and given their grace period before the store closes.
       service.apps.stopWindows();

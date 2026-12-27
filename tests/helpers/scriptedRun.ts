@@ -32,7 +32,7 @@ export function tokensRead(now: Sent, before?: Sent): { all: number; fresh: numb
   return { all: tokens(all), fresh: tokens(all.slice(same)) };
 }
 
-export async function scriptedRun(t: { after: (fn: () => unknown) => void }, folder?: string, options: { window?: number; browser?: Parameters<typeof makeService>[0] } = {}) {
+export async function scriptedRun(t: { after: (fn: () => unknown) => void }, folder?: string, options: { window?: number; browser?: Parameters<typeof makeService>[0]; keyring?: Parameters<typeof makeService>[1] } = {}) {
   const previousDemo = process.env.FARADAY_FORCE_DEMO;
   delete process.env.FARADAY_FORCE_DEMO;
   let replies: Reply[] | Mind = [];
@@ -76,7 +76,7 @@ export async function scriptedRun(t: { after: (fn: () => unknown) => void }, fol
   const address = server.address();
   const url = `http://127.0.0.1:${typeof address === "object" && address ? address.port : 0}`;
   const fixture = copyFixture();
-  const { service, dataDir } = await makeService(options.browser);
+  const { service, dataDir } = await makeService(options.browser, options.keyring);
   t.after(async () => {
     service.close();
     fixture.cleanup();

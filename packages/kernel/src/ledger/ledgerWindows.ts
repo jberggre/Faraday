@@ -257,6 +257,7 @@ function readWindow(db: DatabaseSync, pool: PoolRow, win: WindowRow, now: string
     basis: reported ? "reported" : eventsUsed > 0 ? "counted" : "none",
     state: {
       name: win.name,
+      unit: win.unit,
       limit: win.limit_value,
       used: eventsUsed + holds,
       anchor,

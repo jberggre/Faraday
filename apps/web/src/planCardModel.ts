@@ -13,6 +13,7 @@ export interface LocalOfferShape {
 
 /** The shape of the daemon's last run record. */
 export interface LastRunShape {
+  unchecked?: string[];
   status: string;
   reason?: string;
   offer?: LocalOfferShape;
@@ -35,6 +36,7 @@ export interface PlanButtons {
   remove: boolean;
   approve: boolean;
   reject: boolean;
+  retry: boolean;
 }
 
 export interface PlanCardView {
@@ -113,12 +115,14 @@ export function guiDetails(step: RoutedStep): string[] | null {
 }
 
 /** One line per step, in plan order. */
-export function stepLines(plan: RoutedPlan): PlanStepLine[] {
+export function stepLines(plan: RoutedPlan, unchecked: readonly string[] = []): PlanStepLine[] {
   return plan.steps.map((step, index) => ({
     number: index + 1,
     id: step.id,
     title: step.title,
-    kindLabel: kindLabel(step.kind),
+    kindLabel: kindLabel(step.kind) + (unchecked.some((check) => check === step.id || check.startsWith(`${step.id}-verify`))
+      ? (step.kind === "build" ? ", done, not checked" : ", no verdict")
+      : plan.done?.[step.id] === undefined ? "" : ", done"),
     providerModel: `${step.provider}, ${step.model === "*" ? "default model" : step.model}`,
     reason: step.reason,
     estimate: plainEstimate(step.estimate),
@@ -142,16 +146,19 @@ export function shouldPollPlan(state: PlanState): boolean {
 }
 
 /** Edit, remove and approve are offered only while proposed; Cancel plan stays available while approved or running. */
-export function buttonsFor(state: PlanState): PlanButtons {
+export function buttonsFor(state: PlanState, unchecked = false): PlanButtons {
   const proposed = state === "proposed";
   const cancellable = proposed || state === "approved" || state === "running";
-  return { edit: proposed, remove: proposed, approve: proposed, reject: cancellable };
+  return { edit: proposed, remove: proposed, approve: proposed, reject: cancellable, retry: state === "failed" || state === "rejected" || (state === "done" && unchecked) };
 }
 
 /** What the last run did, in plain words. Null when no run has happened. */
 export function lastRunText(lastRun: LastRunShape | undefined): string | null {
   if (!lastRun) return null;
-  if (lastRun.status === "ran") return "All steps ran.";
+  if (lastRun.status === "ran") {
+    if (lastRun.unchecked?.length) return `Finished, but not all of it was checked: ${lastRun.reason ?? "a check gave no verdict"}.`;
+    return lastRun.reason ? `All steps ran, but ${lastRun.reason}.` : "All steps ran.";
+  }
   if (lastRun.status === "needs-reapproval") {
     return `Needs your approval again${lastRun.reason ? `: ${lastRun.reason}` : "."}`;
   }
@@ -197,14 +204,16 @@ export function providerOptions(current: string): ProviderOption[] {
 
 /** Everything the card shows for one plan. */
 export function planCardView(plan: RoutedPlan, lastRun?: LastRunShape): PlanCardView {
+  const unchecked = plan.state === "done" ? lastRun?.unchecked ?? [] : [];
   return {
     task: plan.task,
-    stateLabel: stateLabel(plan.state),
+    stateLabel: unchecked.length > 0 ? "Done, not fully checked" : stateLabel(plan.state),
     banner: untrustedBanner(plan.origin),
     droppedVerify: droppedVerifyNote(plan),
-    lines: stepLines(plan),
-    buttons: buttonsFor(plan.state),
-    lastRun: lastRunText(lastRun),
+    lines: stepLines(plan, unchecked),
+    buttons: buttonsFor(plan.state, unchecked.length > 0),
+    // While a retry runs, what the run before it came to is out of date.
+    lastRun: plan.state === "running" ? null : lastRunText(lastRun),
     offer: lastRun?.offer ?? null,
   };
 }

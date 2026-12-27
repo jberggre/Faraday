@@ -139,7 +139,7 @@ async function decideRules(input: RulesRunInput, rules: ProjectRulesFile | undef
   const size = `${rules.totalChars.toLocaleString("en-US")} characters of working notes`;
   const found = saved
     ? `This project's ${rules.name} has changed since you last answered (${size} now). Faraday's own runs can change it, so read it first.`
-    : `This project has a ${rules.name} file with ${size}.`;
+    : `This project has ${/^[aeio]/i.test(rules.name) ? "an" : "a"} ${rules.name} file with ${size}.`;
   const question = `${found} Let Faraday follow it as this project's notes? It cannot grant permissions or loosen Faraday's rules. Asked again only if the file changes.`;
   let answer = "";
   try {

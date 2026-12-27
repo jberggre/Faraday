@@ -14,6 +14,7 @@ import type { CommandReach } from "./reachSandbox.ts";
 import { INSIDE_RELAY, INSIDE_SOCKET, RELAY_SCRIPT, startEgress } from "./egress.ts";
 import { trackStarted } from "./keyGuard.ts";
 import { openWayOut } from "./wayOut.ts";
+export { loopbackPorts } from "./wayOut.ts";
 export { BROWSER_CHECK_AGENT, mayHaveKey, trackStarted } from "./keyGuard.ts";
 export { isPrivateAddress } from "./publicAddress.ts";
 export { publicTarget } from "./egress.ts";
@@ -87,6 +88,27 @@ export interface ExecResult {
   sandboxed: boolean;
 }
 
+/** Keeps the end of a long stream, and says where its start was cut and how many lines that took. */
+function keepEnd(limit: number): { add: (text: string) => void; text: () => string } {
+  let held = "";
+  let lines = 0;
+  let cut = false;
+  return {
+    add(text) {
+      held += text;
+      if (held.length <= limit) return;
+      let at = held.length - limit;
+      // Cut after a whole line where there is one.
+      const end = held.indexOf("\n", at - 1);
+      if (end >= 0 && end < held.length - 1) at = end + 1;
+      for (let i = held.indexOf("\n"); i >= 0 && i < at; i = held.indexOf("\n", i + 1)) lines++;
+      held = held.slice(at);
+      cut = true;
+    },
+    text: () => (!cut ? held : `${lines ? `[first ${lines} lines not kept]` : "[start of a long line not kept]"}\n${held}`),
+  };
+}
+
 function runProcess(
   file: string,
   args: string[],
@@ -103,8 +125,8 @@ function runProcess(
       detached: true,
     });
     child.once("close", trackStarted(child.pid));
-    let stdout = "";
-    let stderr = "";
+    const stdout = keepEnd(400_000);
+    const stderr = keepEnd(200_000);
     let timedOut = false;
     const killChild = () => {
       try {
@@ -131,23 +153,21 @@ function runProcess(
     options.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (buf: Buffer) => {
       const text = buf.toString("utf8");
-      stdout += text;
+      stdout.add(text);
       options.onOutput?.(text);
-      if (stdout.length > 400_000) stdout = stdout.slice(-400_000);
     });
     child.stderr.on("data", (buf: Buffer) => {
       const text = buf.toString("utf8");
-      stderr += text;
+      stderr.add(text);
       options.onOutput?.(text);
-      if (stderr.length > 200_000) stderr = stderr.slice(-200_000);
     });
     child.on("error", (error) => {
       cleanup();
-      resolvePromise({ exitCode: 127, stdout, stderr: `${stderr}${error.message}`, timedOut });
+      resolvePromise({ exitCode: 127, stdout: stdout.text(), stderr: `${stderr.text()}${error.message}`, timedOut });
     });
     child.on("close", (code) => {
       cleanup();
-      resolvePromise({ exitCode: code, stdout, stderr, timedOut });
+      resolvePromise({ exitCode: code, stdout: stdout.text(), stderr: stderr.text(), timedOut });
     });
   });
 }
@@ -440,6 +460,8 @@ export interface BackgroundInput {
   network?: Network;
   env?: Record<string, string>;
   reach?: CommandReach;
+  /** Ports on this computer that a server the command starts is never offered on. */
+  keepPorts?: number[];
 }
 
 export interface BackgroundHandle {
@@ -456,10 +478,10 @@ export interface BackgroundHandle {
 // Start a long-running command (dev server, watcher, job) in its own process
 // group. Output stays in a capped buffer that the owner or agent can read.
 /** The bwrap arguments for a model's command, and how to shut the way out again. */
-function shutCommand(workspaceRoot: string, input: { command: string; network?: Network; reach?: CommandReach }, inbound: boolean): { args: string[]; close(): void } {
+function shutCommand(workspaceRoot: string, input: { command: string; network?: Network; reach?: CommandReach; keepPorts?: number[] }, inbound: boolean): { args: string[]; close(): void } {
   const args = commandArgs(workspaceRoot, input.command, input.network === "shared", input.reach);
   if (input.network !== true || isConfined(workspaceRoot)) return { args, close: () => {} };
-  const way = openWayOut({ inbound });
+  const way = openWayOut({ inbound, keep: input.keepPorts });
   const end = args.lastIndexOf("--");
   return { args: [...args.slice(0, end), ...way.args, "--", ...way.run(args[end + 1], args.slice(end + 2))], close: way.close };
 }
@@ -479,12 +501,18 @@ export async function spawnCommand(input: BackgroundInput): Promise<BackgroundHa
   const file = useSandbox ? "/usr/bin/bwrap" : "/bin/sh";
   const shut = useSandbox ? shutCommand(workspaceRoot, input, true) : null;
   const args = shut?.args ?? ["-c", input.command];
-  const child = spawn(file, args, {
-    cwd: workspaceRoot,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: true,
-  });
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(file, args, {
+      cwd: workspaceRoot,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    });
+  } catch (error) {
+    shut?.close();
+    throw error;
+  }
   let buffer = "";
   let exitCode: number | null = null;
   let running = true;

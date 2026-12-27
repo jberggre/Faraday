@@ -8,14 +8,23 @@ import { stdin as input, stdout as output } from "node:process";
 import { join } from "node:path";
 import { FULL_ACCESS_PHRASE, RUN_MODES, ROUTES, ACCESS_MODES, resolveRunDefaults } from "@faraday/protocol";
 import type { AccessMode, ApprovalDecision, Fact, HarnessSettings, RouteName, RunMode } from "@faraday/protocol";
-import { FaradayService, checkOutbound, defaultDataDir, defaultWorkDir, fenceCanaryResults, formatBenchmark, policyOf , NO_MODEL_MESSAGE } from "@faraday/kernel";
+import { FaradayService, checkOutbound, defaultDataDir, defaultWorkDir, fenceCanaryResults, formatBenchmark, policyOf , NO_MODEL_MESSAGE, listOllamaModels, normalizeModelName } from "@faraday/kernel";
 import { probeSandbox } from "@faraday/sys";
 import { createFaradayServer } from "../../daemon/src/server.ts";
 import { runConsole } from "./tui/console.ts";
 import type { ConsoleFlags } from "./tui/console.ts";
 import { runLineRepl } from "./tui/line.ts";
+import { cleanText, showHidden } from "./tui/text.ts";
 
 const args = process.argv.slice(2);
+
+// "| head" closes the pipe early. That is the reader's choice, not an error to report.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EPIPE") process.exit(0);
+    throw error;
+  });
+}
 
 function dataDir(): string {
   return defaultDataDir();
@@ -63,6 +72,7 @@ Usage:
   faraday open [--no-open]       let a browser into the web app (once per browser)
   faraday menu add|remove        "Open Faraday" in the Linux apps menu
   faraday autostart add|remove   start Faraday when you log in (Linux)
+  faraday update [check|back]    get the newest version after asking, or return to the one before
   faraday status                  show the running daemon URL and pid
   faraday stop                    stop the local daemon
   faraday brief                   print the owner's Today digest
@@ -138,21 +148,15 @@ async function workRun(flags: Flags): Promise<void> {
     process.exitCode = 2;
     return;
   }
+  const known = ["workspace", "mode", "route", "access", "session", "confirm", "yes", "deny", "demo", "json", "force", "all"];
+  const unknown = [...Object.keys(flags.values), ...flags.booleans].find((name) => !known.includes(name));
+  if (unknown) {
+    console.error(`Unknown option --${unknown}. See: faraday --help`);
+    process.exitCode = 2;
+    return;
+  }
   const svc = service();
   try {
-    let workspaceId = stringFlag(flags, "workspace");
-    let workspace = workspaceId ? svc.sessions.addWorkspace({ path: workspaceId }) : svc.store.listWorkspaces()[0];
-    if (!workspace) {
-      const added = svc.sessions.addWorkspace({ path: process.cwd() });
-      workspace = added;
-    }
-    const sessionId = stringFlag(flags, "session");
-    const session = sessionId ? svc.sessions.getSession(sessionId) : svc.sessions.createSession(workspace.id);
-    if (!session) {
-      console.error("Session not found.");
-      process.exitCode = 2;
-      return;
-    }
     const modeInput = stringFlag(flags, "mode");
     if (modeInput !== undefined && !RUN_MODES.includes(modeInput as RunMode)) {
       console.error(`Mode must be one of: ${RUN_MODES.join(", ")}.`);
@@ -182,13 +186,40 @@ async function workRun(flags: Flags): Promise<void> {
       return;
     }
 
+    let workspaceId = stringFlag(flags, "workspace");
+    let workspace = workspaceId ? svc.sessions.addWorkspace({ path: workspaceId }) : svc.store.listWorkspaces()[0];
+    if (!workspace) {
+      const added = svc.sessions.addWorkspace({ path: process.cwd() });
+      workspace = added;
+    }
+    const sessionId = stringFlag(flags, "session");
+    // A session belongs to its own project, so that folder is the one worked in, and the one named.
+    const own = sessionId ? svc.sessions.getSession(sessionId) : null;
+    const home = own ? svc.store.getWorkspace(own.workspaceId) : null;
+    if (home && workspaceId && home.path !== workspace.path) {
+      console.error(`That session belongs to ${home.path}. Leave --workspace out, or start a new session there.`);
+      process.exitCode = 2;
+      return;
+    }
+    console.log(`[files] ${(home ?? workspace).path}`);
+    const session = sessionId ? svc.sessions.getSession(sessionId) : svc.sessions.createSession(workspace.id);
+    if (!session) {
+      console.error("Session not found.");
+      process.exitCode = 2;
+      return;
+    }
     const rl = input.isTTY && !flags.booleans.has("yes") && !flags.booleans.has("deny")
       ? createInterface({ input, output })
       : null;
-    const approve = async (action: { summary: string; preview: { kind: string; body: string }; risk: string; ownerAct: boolean }, verdict: { reason: string; alternative?: string }): Promise<ApprovalDecision> => {
-      console.log(`\n[approval] ${action.summary}`);
+    const approve = async (action: { summary: string; preview: { kind: string; body: string }; risk: string; ownerAct: boolean; effects?: { sendOrKeep?: boolean } }, verdict: { reason: string; alternative?: string }): Promise<ApprovalDecision> => {
+      console.log(`\n[approval] ${showHidden(action.summary)}`);
       console.log(`  why: ${verdict.reason}`);
-      console.log(`  ${action.preview.kind}: ${action.preview.body.split("\n").slice(0, 8).join("\n  ")}`);
+      // Typed text going out is a person's choice each time: --yes does not make it.
+      if (action.effects?.sendOrKeep) {
+        console.log(showHidden(action.preview.body));
+        return rl && /^y(es)?$/i.test((await rl.question("Send it? [y/N, N keeps it here]: ")).trim()) ? "once" : "deny";
+      }
+      console.log(`  ${action.preview.kind}: ${showHidden(action.preview.body).split("\n").slice(0, 8).join("\n  ")}`);
       if (action.ownerAct) console.log("  This is an owner act. It is never covered by a grant.");
       if (flags.booleans.has("yes")) return "once";
       if (flags.booleans.has("deny") || !rl) return "deny";
@@ -213,12 +244,12 @@ async function workRun(flags: Flags): Promise<void> {
         if (parts.length > 0) console.log(`[context] ${parts.join(" · ")}`);
       }
       if (event.type === "assistant.delta") {
-        process.stdout.write(String(event.data.text ?? ""));
+        process.stdout.write(cleanText(String(event.data.text ?? "")));
         sawDelta = true;
         streamedAny = true;
       }
       if (event.type === "assistant.message") {
-        if (!sawDelta) console.log(`\n${String(event.data.text ?? "")}`);
+        if (!sawDelta) console.log(`\n${cleanText(String(event.data.text ?? ""))}`);
         else process.stdout.write("\n");
         sawDelta = false;
       }
@@ -229,27 +260,32 @@ async function workRun(flags: Flags): Promise<void> {
           process.stdout.write("\n");
           sawDelta = false;
         }
-        console.log(`\n[question] ${question.question ?? ""}${question.options?.length ? `\n  options: ${question.options.join(" | ")}` : ""}`);
+        console.log(cleanText(`\n[question] ${question.question ?? ""}${question.options?.length ? `\n  options: ${question.options.join(" | ")}` : ""}`));
         if (rl && input.isTTY) {
           void rl.question("Answer: ").then((answer) => {
             svc.runControl.answerQuestion(question.id as string, answer.trim() || "Use your best judgement.");
           });
         } else {
           console.log("[question] No interactive terminal; answering: Proceed with your best judgement.");
-          svc.runControl.answerQuestion(question.id, "Proceed with your best judgement.");
+          // After this event returns: the run only starts waiting for the answer then.
+          const id = question.id;
+          setImmediate(() => svc.runControl.answerQuestion(id, "Proceed with your best judgement."));
         }
       }
       if (event.type === "plan.updated") {
         const steps = Array.isArray(event.data.steps) ? (event.data.steps as Array<{ title?: string; status?: string }>) : [];
-        console.log(`\n[plan] ${String(event.data.goal ?? "")}`);
-        for (const step of steps) console.log(`  [${step.status ?? "pending"}] ${step.title ?? ""}`);
+        const items = Array.isArray(event.data.items) ? (event.data.items as unknown[]).map(String) : [];
+        console.log(cleanText(`\n[plan] ${String(event.data.goal ?? "")}`).trimEnd());
+        for (const step of steps) console.log(cleanText(`  [${step.status ?? "pending"}] ${step.title ?? ""}`));
+        for (const item of items) console.log(cleanText(`  - ${item}`));
       }
       if (event.type === "tool.started") {
         if (sawDelta) {
           process.stdout.write("\n");
           sawDelta = false;
         }
-        console.log(`[tool] ${String(event.data.name)} ${JSON.stringify(event.data.arguments)}`);
+        const shown = cleanText(JSON.stringify(event.data.arguments) ?? "");
+        console.log(`[tool] ${String(event.data.name)} ${shown.length > 200 ? `${shown.slice(0, 200)}… (${shown.length} characters)` : shown}`);
       }
       if (event.type === "tool.finished") {
         if (event.data.denied) console.log(`[denied] ${String(event.data.reason ?? "not allowed")}`);
@@ -267,45 +303,17 @@ async function workRun(flags: Flags): Promise<void> {
     unsubscribe();
     if (rl) rl.close();
     if (result.status === "done") {
-      if (!streamedAny) console.log(`\n${result.text}`);
+      if (!streamedAny) console.log(`\n${cleanText(result.text)}`);
       console.log(`\nsession: ${session.id}  run: ${handle.runId}`);
       process.exitCode = 0;
     } else {
-      if (result.text && !streamedAny) console.log(`\n${result.text}`);
+      if (result.text && !streamedAny) console.log(`\n${cleanText(result.text)}`);
       console.error(`\nRun failed: ${result.error ?? "unknown error"}`);
       if (result.error === NO_MODEL_MESSAGE) console.error("Or choose one with: faraday fleet set-local NAME. To try the sample project with the built-in Demo model, add --demo.");
       console.error(`session: ${session.id}  run: ${handle.runId}`);
       process.exitCode = 2;
     }
   } finally {
-    svc.close();
-  }
-}
-
-async function workChat(): Promise<void> {
-  const svc = service();
-  const rl = createInterface({ input, output });
-  const workspace = svc.store.listWorkspaces()[0] ?? svc.sessions.addWorkspace({ path: process.cwd() });
-  const session = svc.sessions.createSession(workspace.id);
-  const { mode, route, access } = resolveRunDefaults(svc.config.config.harness);
-  if (access === "full") {
-    console.error("Full access needs the typed confirmation phrase. Use the full-screen console or faraday work run --confirm.");
-    rl.close();
-    svc.close();
-    process.exitCode = 2;
-    return;
-  }
-  console.log(`Faraday chat in ${workspace.name}. Type "exit" to leave.`);
-  try {
-    while (true) {
-      const text = (await rl.question("\n> ")).trim();
-      if (!text || text === "exit" || text === "quit") break;
-      const handle = svc.runControl.startTurn(session.id, { text, mode, route, access });
-      const result = await svc.runControl.waitForRun(handle.runId);
-      console.log(`\n${result.status === "done" ? result.text : [result.text, `Run failed: ${result.error}`].filter(Boolean).join("\n\n")}`);
-    }
-  } finally {
-    rl.close();
     svc.close();
   }
 }
@@ -333,12 +341,12 @@ function printEvents(id: string): void {
   }
 }
 
-function runWork(sub: string | undefined, flags: Flags): Promise<void> | void {
+function runWork(sub: string | undefined, flags: Flags, rest: string[]): Promise<void> | void {
   if (sub === "run" || sub === "continue") {
     if (sub === "continue") flags.positional = flags.positional.slice(0);
     return workRun({ ...flags, positional: flags.positional.slice(1) });
   }
-  if (sub === "chat" || sub === "repl") return workChat();
+  if (sub === "chat" || sub === "repl") return runLineRepl(parseConsoleFlags(rest.filter((arg) => arg !== sub)));
   if (sub === "sessions" || sub === "list") return printSessions();
   if (sub === "events") return printEvents(flags.positional[0] ?? "");
   if (sub === "revert" || sub === "rollback") {
@@ -362,6 +370,11 @@ function runWork(sub: string | undefined, flags: Flags): Promise<void> | void {
     const svc = service();
     try {
       const sessionId = stringFlag(flags, "session");
+      if (sessionId && !svc.sessions.getSession(sessionId)) {
+        console.error("Session not found.");
+        process.exitCode = 2;
+        return;
+      }
       const sessions = sessionId ? [svc.sessions.getSession(sessionId)].filter((s): s is NonNullable<typeof s> => Boolean(s)) : svc.store.listSessions(50);
       let plan: { body: string; title: string; sessionId: string } | undefined;
       for (const session of sessions) {
@@ -460,8 +473,25 @@ async function runFleet(sub: string | undefined, flags: Flags): Promise<void> {
       if (context !== undefined) patch.localContextWindow = Number(context);
       const timeout = stringFlag(flags, "timeout");
       if (timeout !== undefined) patch.localTimeoutMs = Number(timeout);
+      if (context !== undefined && !(Number(context) >= 2048)) {
+        console.error("--context needs a number of 2048 or more.");
+        process.exitCode = 2;
+        return;
+      }
+      if (timeout !== undefined && !(Number(timeout) >= 5000)) {
+        console.error("--timeout needs milliseconds, 5000 or more.");
+        process.exitCode = 2;
+        return;
+      }
       const url = stringFlag(flags, "url");
       if (url !== undefined) patch.ollamaUrl = url;
+      // A name Ollama does not have would only fail at the next chat. With no engine to ask, it is taken as typed.
+      const installed = await listOllamaModels(url ?? svc.config.config.models.ollamaUrl).catch(() => null);
+      if (installed && !installed.some((found) => normalizeModelName(found.name) === normalizeModelName(model))) {
+        console.error(`Ollama does not have a model called ${model}. Installed: ${installed.map((found) => found.name).join(", ") || "none"}.`);
+        process.exitCode = 2;
+        return;
+      }
       const next = await svc.connections.setLocalModel(patch);
       console.log(`Local model set to ${next.localModel} (thinks first: ${thinkingText(next.localThinking, next.localModel)}, context=${next.localContextWindow}, timeout=${next.localTimeoutMs} ms, url=${next.ollamaUrl}).`);
       return;
@@ -645,7 +675,8 @@ function runLibrary(sub: string | undefined, flags: Flags): void {
         return;
       }
       if (action === "delete") {
-        console.log(svc.deleteFact(flags.positional[2] ?? "") ? "Deleted." : "Fact not found.");
+        if (svc.deleteFact(flags.positional[2] ?? "")) console.log("Deleted.");
+        else notFound("Fact not found.");
         return;
       }
       if (action === "export") {
@@ -666,6 +697,11 @@ function runLibrary(sub: string | undefined, flags: Flags): void {
       if (action === "create") {
         const name = flags.positional[2];
         const body = flags.positional.slice(3).join(" ");
+        if (!name) {
+          console.error("Usage: faraday library skills create <name> <body>");
+          process.exitCode = 2;
+          return;
+        }
         const skill = svc.skills.createSkill({ name, description: "Local skill", body });
         console.log(`Created draft skill ${skill.id} (${skill.name}).`);
         return;
@@ -750,7 +786,8 @@ function runLibrary(sub: string | undefined, flags: Flags): void {
         return;
       }
       if (action === "delete") {
-        console.log(svc.deleteKnowledge(flags.positional[2] ?? "") ? "Deleted." : "Document not found.");
+        if (svc.deleteKnowledge(flags.positional[2] ?? "")) console.log("Deleted.");
+        else notFound("Document not found.");
         return;
       }
       if (action === "list" || !action) {
@@ -807,6 +844,30 @@ async function runAutomate(sub: string | undefined, flags: Flags): Promise<void>
       if (action === "run") {
         const handle = svc.scheduler.runJobNow(flags.positional[2] ?? "");
         console.log(`Started job run: session ${handle.sessionId} run ${handle.runId}`);
+        // The run lives in this process, so it stays until the run ends. Nobody here can approve or answer.
+        const unsubscribe = svc.subscribe((event) => {
+          if (event.runId !== handle.runId) return;
+          if (event.type === "approval.requested") {
+            setImmediate(() => {
+              for (const approval of svc.store.listApprovals("pending", 20).filter((a) => a.runId === handle.runId)) {
+                console.log(`[denied] Needs your approval, which this command cannot ask for: ${showHidden(approval.action.summary)}`);
+                svc.runControl.decideApproval(approval.id, "deny");
+              }
+            });
+          }
+          if (event.type === "question.asked") {
+            const id = (event.data.question as { id?: string } | undefined)?.id;
+            if (id) setImmediate(() => svc.runControl.answerQuestion(id, "Proceed with your best judgement."));
+          }
+        });
+        let run = svc.store.getRun(handle.runId);
+        while (run && !["done", "failed", "cancelled"].includes(run.status)) {
+          await sleep(200);
+          run = svc.store.getRun(handle.runId);
+        }
+        unsubscribe();
+        console.log(`Job run ${run?.status ?? "ended"}.${run?.error ? ` ${cleanText(run.error)}` : ""}`);
+        if (run?.status !== "done") process.exitCode = 2;
         return;
       }
       if (action === "pause" || action === "resume") {
@@ -815,7 +876,8 @@ async function runAutomate(sub: string | undefined, flags: Flags): Promise<void>
         return;
       }
       if (action === "delete") {
-        console.log(svc.scheduler.deleteJob(flags.positional[2] ?? "") ? "Deleted." : "Job not found.");
+        if (svc.scheduler.deleteJob(flags.positional[2] ?? "")) console.log("Deleted.");
+        else notFound("Job not found.");
         return;
       }
       if (action === "list" || !action) {
@@ -832,6 +894,11 @@ async function runAutomate(sub: string | undefined, flags: Flags): Promise<void>
         const to = flags.positional[2];
         const subject = flags.positional[3];
         const body = flags.positional.slice(4).join(" ");
+        if (!to || !subject || !body) {
+          console.error("Usage: faraday automate outbox draft <to> <subject> <body>");
+          process.exitCode = 2;
+          return;
+        }
         const draft = svc.createDraft({ to, subject, body });
         console.log(`Draft ${draft.id} created. Only the owner can send it.`);
         return;
@@ -842,7 +909,8 @@ async function runAutomate(sub: string | undefined, flags: Flags): Promise<void>
         return;
       }
       if (action === "delete") {
-        console.log(svc.deleteDraft(flags.positional[2] ?? "") ? "Deleted." : "Draft not found.");
+        if (svc.deleteDraft(flags.positional[2] ?? "")) console.log("Deleted.");
+        else notFound("Draft not found.");
         return;
       }
       if (action === "list" || !action) {
@@ -924,6 +992,11 @@ async function runControl(sub: string | undefined, flags: Flags): Promise<void> 
       return;
     }
     if (sub === "sandbox") {
+      if (flags.positional[1] !== "prove") {
+        console.error("Usage: faraday control sandbox prove");
+        process.exitCode = 2;
+        return;
+      }
       const proof = await probeSandbox(true);
       await svc.connections.refreshPassports(true);
       console.log(`${proof.proven ? "PROVEN" : "NOT PROVEN"} ${proof.backend}: ${proof.detail}`);
@@ -942,6 +1015,11 @@ async function runControl(sub: string | undefined, flags: Flags): Promise<void> 
       }
       if (action === "check") {
         const text = flags.positional.slice(2).join(" ");
+        if (!text) {
+          console.error("Usage: faraday control fence check <text>");
+          process.exitCode = 2;
+          return;
+        }
         const result = checkOutbound(policyOf(svc.config.config.privacy), { text });
         console.log(result.blocked ? `BLOCKED: ${result.reason}` : `ALLOWED: ${result.reason}`);
         for (const f of result.findings) console.log(`  ${f.rule} (${f.kind}): ${f.sample}`);
@@ -1099,7 +1177,8 @@ function runConnect(sub: string | undefined, flags: Flags): void {
         const id = flags.positional[2] ?? "";
         const devices = svc.registry.revokeDevice(id);
         const device = devices.find((d) => d.id === id);
-        console.log(device ? `Revoked device ${device.name} (${device.id}).` : "Device not found.");
+        if (device) console.log(`Revoked device ${device.name} (${device.id}).`);
+        else notFound("Device not found.");
         return;
       }
       if (action === "list") {
@@ -1115,6 +1194,11 @@ function runConnect(sub: string | undefined, flags: Flags): void {
   } finally {
     svc.close();
   }
+}
+
+function notFound(message: string): void {
+  console.error(message);
+  process.exitCode = 2;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1158,6 +1242,10 @@ async function runRunnerGroup(kind: "mission" | "loop", sub: string | undefined,
         process.exitCode = 2;
         return;
       }
+      for (const [name, allowed] of [["mode", RUN_MODES], ["access", ACCESS_MODES], ["route", ROUTES]] as const) {
+        const value = stringFlag(flags, name);
+        if (value !== undefined && !(allowed as readonly string[]).includes(value)) throw new Error(`--${name} must be one of: ${allowed.join(", ")}.`);
+      }
       const workspaceArg = stringFlag(flags, "workspace");
       const workspaceId = workspaceArg ? svc.sessions.addWorkspace({ path: workspaceArg }).id : svc.store.listWorkspaces()[0]?.id;
       const skillsRaw = stringFlag(flags, "skills");
@@ -1186,7 +1274,7 @@ async function runRunnerGroup(kind: "mission" | "loop", sub: string | undefined,
       return;
     }
     const id = flags.positional[1] ?? "";
-    if (!id) {
+    if (!id && ["show", "pause", "stop", "steer", "delete", "start", "resume"].includes(action)) {
       console.error(`Usage: faraday ${kind}s ${action} <id>`);
       process.exitCode = 2;
       return;
@@ -1219,7 +1307,8 @@ async function runRunnerGroup(kind: "mission" | "loop", sub: string | undefined,
       return;
     }
     if (action === "delete") {
-      console.log(svc.registry.deleteRunner(id) ? `Deleted ${id}.` : "Mission or loop not found.");
+      if (svc.registry.deleteRunner(id)) console.log(`Deleted ${id}.`);
+      else notFound("Mission or loop not found.");
       return;
     }
     if (action === "start" || action === "resume") {
@@ -1305,6 +1394,7 @@ function runSettings(sub: string | undefined, flags: Flags): void {
       else if (key === "skillAutoLoad") patch = { skillAutoLoad: bool(raw) };
       else if (key === "notifications") patch = { notifications: bool(raw) };
       else if (key === "safetyCopy") patch = { safetyCopy: bool(raw) };
+      else if (key === "updateCheck") patch = { updateCheck: bool(raw) };
       else throw new Error(`Unknown setting: ${key}`);
       const next = svc.updateHarness(patch, stringFlag(flags, "confirm"));
       console.log(`Set ${key}. Harness settings: ${JSON.stringify(next)}`);
@@ -1349,7 +1439,8 @@ async function runApps(sub: string | undefined, flags: Flags): Promise<void> {
     if (action === "revoke") {
       const grantId = flags.positional[1] ?? "";
       const grant = svc.apps.revokeWrappedAppGrant(grantId);
-      console.log(grant ? `Revoked grant ${grant.id}.` : "Grant not found.");
+      if (grant) console.log(`Revoked grant ${grant.id}.`);
+      else notFound("Grant not found.");
       return;
     }
     if (action === "handoff") {
@@ -1364,6 +1455,11 @@ async function runApps(sub: string | undefined, flags: Flags): Promise<void> {
       return;
     }
     if (action === "input") {
+      if (!flags.positional[1] || !flags.positional[2]) {
+        console.error("Usage: faraday apps input <handoff> <text>");
+        process.exitCode = 2;
+        return;
+      }
       const handoffId = flags.positional[1] ?? "";
       const text = flags.positional.slice(2).join(" ");
       const handoff = svc.inputHandoff(handoffId, text);
@@ -1520,14 +1616,18 @@ async function main(): Promise<void> {
     group = newGroup;
     rest = newSub ? [newSub, ...rest] : rest;
   }
+  if (rest.includes("--help") || rest.includes("-h")) {
+    printHelp();
+    return;
+  }
   const flags = parseFlags(rest);
   const sub = flags.positional[0];
   if (group === "work" || group === "repl" || group === "chat") {
     if (group === "repl" || group === "chat") {
-      await workChat();
+      await runLineRepl(parseConsoleFlags(rest));
       return;
     }
-    await runWork(sub, flags);
+    await runWork(sub, flags, rest);
     return;
   }
   if (group === "missions" || group === "loops") {

@@ -22,6 +22,7 @@ import {
   type MigrationNote,
 } from "./agentsMigration.ts";
 import { DEFAULT_FAST_ENGINE, mergeFastEngine } from "./fastEngine.ts";
+import { mergeProfiles } from "./modelProfile.ts";
 import { mergeThinking } from "./thinking.ts";
 import { runPrivacyMigration } from "./privacyMigration.ts";
 
@@ -74,6 +75,7 @@ function mergeHarness(raw: unknown, fallback: HarnessSettings): HarnessSettings 
     skillAutoLoad: typeof input.skillAutoLoad === "boolean" ? input.skillAutoLoad : fallback.skillAutoLoad,
     notifications: typeof input.notifications === "boolean" ? input.notifications : fallback.notifications,
     safetyCopy: typeof input.safetyCopy === "boolean" ? input.safetyCopy : fallback.safetyCopy,
+    updateCheck: typeof input.updateCheck === "boolean" ? input.updateCheck : fallback.updateCheck,
   };
 }
 
@@ -134,7 +136,7 @@ export function defaultAgents(): AgentRole[] {
       name: "Front Desk",
       mandate: "Understand the request, choose the right route and hand work to the right role.",
       modelRoute: "auto",
-      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "memory_search", "memory_add", "remind", "schedule_task", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "harness_monitor", "delegate"],
+      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "memory_search", "memory_add", "remind", "schedule_task", "watch", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "harness_monitor", "delegate"],
       skills: ["plan-first"],
       maxSteps: 6,
       escalation: "builder",
@@ -145,7 +147,7 @@ export function defaultAgents(): AgentRole[] {
       name: "Builder",
       mandate: "Make the smallest correct change, run the checks and show the evidence.",
       modelRoute: "auto",
-      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "subagent", "delegate", "fs_patch", "fs_edit_lines", "fs_write", "run_command", "run_check", "run_background", "process", "memory_search", "memory_add", "remind", "schedule_task", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "browser_check", "harness_monitor"],
+      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "subagent", "delegate", "fs_patch", "fs_edit_lines", "fs_write", "run_command", "run_check", "run_background", "process", "memory_search", "memory_add", "remind", "schedule_task", "watch", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "browser_check", "harness_monitor"],
       skills: ["plan-first", "verify-change"],
       maxSteps: 40,
       escalation: "architect",
@@ -253,6 +255,7 @@ function mergeConfig(raw: unknown, fallback: FarConfig): FarConfig {
         typeof input.models?.localModel === "string" ? input.models.localModel : fallback.models.localModel,
       localThinking: mergeThinking(fallback.models.localThinking, input.models?.localThinking),
       fastEngine: mergeFastEngine(fallback.models.fastEngine, input.models?.fastEngine),
+      profiles: mergeProfiles(fallback.models.profiles, input.models?.profiles),
       localContextWindow:
         typeof input.models?.localContextWindow === "number" && input.models.localContextWindow >= 2048
           ? Math.min(1_048_576, Math.floor(input.models.localContextWindow))
@@ -352,6 +355,8 @@ export class ConfigStore {
   /** Files set aside since the start, under their new names. */
   readonly keptAside: string[] = [];
   private migrationNote: MigrationNote | null = null;
+  /** The settings files as this process last read or wrote them. */
+  private seen = "";
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -364,6 +369,23 @@ export class ConfigStore {
 
   private file(name: string): string {
     return join(this.configDir, name);
+  }
+
+  private onDisk(): string {
+    return Object.keys(USABLE).map((name) => (existsSync(this.file(name)) ? readFileSync(this.file(name), "utf8") : "")).join("\0");
+  }
+
+  /**
+   * Reads the files again when another process, such as the command line, has changed them, so the next
+   * save keeps that change. A file that is missing or half written is left to save() to deal with.
+   * The config object stays the same one, because others hold on to it.
+   */
+  refresh(): boolean {
+    if (this.onDisk() === this.seen || !existsSync(this.file("faraday.json")) || Object.keys(USABLE).some((name) => this.damaged(name))) return false;
+    const held = this.config;
+    this.load();
+    this.config = Object.assign(held, this.config);
+    return true;
   }
 
   private damaged(name: string): boolean {
@@ -433,6 +455,7 @@ export class ConfigStore {
       }
     }
     this.writeMissingFiles();
+    this.seen = this.onDisk();
   }
 
   // Runs after the agents migration has read agents.json. Only missing files are written:
@@ -467,9 +490,11 @@ export class ConfigStore {
     if (!existsSync(this.file("automations.json"))) {
       writeFileSync(this.file("automations.json"), JSON.stringify(this.automationsDoc(), null, 2));
     }
+    this.seen = this.onDisk();
   }
 
   updatePreferences(patch: Partial<UserPreferences>): UserPreferences {
+    this.refresh();
     const current = this.config.preferences;
     const depth = patch.depth && isDepth(patch.depth) ? patch.depth : current.depth;
     const next: UserPreferences = {
@@ -501,6 +526,7 @@ export class ConfigStore {
   }
 
   updateHarness(patch: Partial<HarnessSettings>): HarnessSettings {
+    this.refresh();
     const next = mergeHarness({ ...this.config.harness, ...patch }, this.config.harness);
     this.config.harness = next;
     this.config.defaults.mode = next.defaultMode;
@@ -513,6 +539,7 @@ export class ConfigStore {
   }
 
   updatePrivacy(patch: { checks?: boolean; privateProjects?: string[]; keywords?: string[] }): FarConfig["privacy"] {
+    this.refresh();
     if (typeof patch.checks === "boolean") {
       this.config.privacy.checks = patch.checks;
       // Saving the setting answers the note about an earlier update.
@@ -543,6 +570,7 @@ export class ConfigStore {
   }
 
   setRoute(route: RouteName): void {
+    this.refresh();
     if (isRouteName(route)) {
       this.config.preferences.route = route;
       this.config.defaults.route = route;
@@ -552,6 +580,7 @@ export class ConfigStore {
   }
 
   updateModels(patch: Partial<FarConfig["models"]>): FarConfig["models"] {
+    this.refresh();
     const current = this.config.models;
     const next: FarConfig["models"] = {
       ...current,
@@ -559,6 +588,7 @@ export class ConfigStore {
       localModel: typeof patch.localModel === "string" ? patch.localModel.trim() : current.localModel,
       localThinking: mergeThinking(current.localThinking, patch.localThinking),
       fastEngine: mergeFastEngine(current.fastEngine, patch.fastEngine),
+      profiles: mergeProfiles(current.profiles, patch.profiles),
       localContextWindow:
         typeof patch.localContextWindow === "number" && patch.localContextWindow >= 2048
           ? Math.min(1_048_576, Math.floor(patch.localContextWindow))
@@ -580,6 +610,7 @@ export class ConfigStore {
   }
 
   updateSearch(patch: Partial<FarConfig["search"]>): FarConfig["search"] {
+    this.refresh();
     const current = this.config.search;
     const next: FarConfig["search"] = {
       provider:

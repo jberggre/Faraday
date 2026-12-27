@@ -167,6 +167,18 @@ test("a secret is refused before any card is shown, and the refused text is not 
   assert.match(out.requests.at(-1)!.messages.at(-1)!.content!, /was not saved/);
 });
 
+test("a request that says every week gets one weekly task, never also a single one", async (t) => {
+  const { service, run } = await scriptedRun(t);
+  const text = "List my downloads.";
+  const out = await run(
+    [call("schedule_task", { day: "monday", text }), call("schedule_task", { repeat: "weekly", at: "09:00", day: "monday", text }), call("schedule_task", { repeat: "weekly", at: "09:00", day: "monday", text }), done],
+    { mode: "build", access: "ask", decide: "once", text: "Every Monday at 9 list my downloads." },
+  );
+  assert.equal(out.asked.length, 1, "one card");
+  assert.match(out.asked[0]!.action.summary, /every Monday at 09:00/);
+  assert.equal(service.store.listJobs().length, 1);
+});
+
 test("a reminder or task that holds a password is refused before any card", async (t) => {
   const { run } = await scriptedRun(t);
   for (const [name, text] of [["remind", "bank PIN is 4821"], ["schedule_task", "log in, password: hunter2x"]]) {

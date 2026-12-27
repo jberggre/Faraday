@@ -8,6 +8,7 @@ import { freeCardMib } from "./gpuTurns.ts";
 import { ModelUnavailableError, requestSignal } from "./models.ts";
 import type { ModelAdapter, ModelRequest, ModelResponse, ModelToolCall } from "./models.ts";
 import { assertMaySend, isLocalModel } from "./reach.ts";
+import { modelFetch } from "./longFetch.ts";
 import { THINKING_MAX_TOKENS, normalizeModelName } from "./thinking.ts";
 
 export type FastEngineSettings = FarConfig["models"]["fastEngine"];
@@ -286,7 +287,7 @@ async function askSwap(fast: FastEngineSettings, request: ModelRequest, think: b
   };
   let res: Response;
   try {
-    res = await fetch(`${fast.url}/chat/completions`, {
+    res = await modelFetch(`${fast.url}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -297,12 +298,11 @@ async function askSwap(fast: FastEngineSettings, request: ModelRequest, think: b
           : {}),
         stream: true,
         stream_options: { include_usage: true },
-        temperature: 0.1,
+        temperature: request.temperature ?? 0.1,
         chat_template_kwargs: { enable_thinking: think },
         ...(maxTokens ? { max_tokens: maxTokens } : {}),
       }),
-      signal,
-    });
+    }, request.timeoutMs ?? defaultTimeoutMs, signal);
   } catch (error) {
     throw failed(error);
   }

@@ -33,7 +33,7 @@ test("a project that a task or a scheduled job is using is not removed", async (
   service.store.createRun({ id: "run_busy", sessionId: chat.id, workspaceId: workspace.id, status: "acting", mode: "build", access: "ask", route: "private", model: "m", prompt: "p", startedAt: Math.floor(Date.now() / 1000) });
   assert.throws(() => service.sessions.removeWorkspace(workspace.id), /still working in Throwaway/);
   service.store.updateRun("run_busy", { status: "done" });
-  const job = service.scheduler.createJob({ title: "Nightly", prompt: "p", workspaceId: workspace.id, schedule: { kind: "interval", everyMinutes: 60 } });
+  const job = service.scheduler.createJob({ title: "Nightly", prompt: "p", workspaceId: workspace.id, schedule: { kind: "every", minutes: 60 } });
   assert.throws(() => service.sessions.removeWorkspace(workspace.id), /"Nightly" uses Throwaway/);
   service.store.updateJob(job.id, { enabled: false });
   service.sessions.removeWorkspace(workspace.id);

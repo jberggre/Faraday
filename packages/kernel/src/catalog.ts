@@ -45,7 +45,7 @@ export function defaultPacks(): PackRecord[] {
     {
       id: "voice-live",
       name: "Voice & Live",
-      description: "Nebula presence layer and captions. Local speech sidecars are not built yet.",
+      description: "Voice and captions. Local speech add-ons are not built yet.",
       enabled: true,
       permissions: ["microphone (optional)", "speaker (optional)"],
       status: "experimental",

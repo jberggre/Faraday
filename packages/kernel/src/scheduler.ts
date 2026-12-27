@@ -5,6 +5,7 @@ import { Store } from "./store.ts";
 import { MONITOR_PROMPT } from "./benchmark.ts";
 import type { RunnerManager } from "./runners.ts";
 import { fireReminder, type ReminderListener } from "./remember.ts";
+import { checkDueWatches, checkWatch, createWatch, watchesSettled, watchSources } from "./watch.ts";
 import { bindCtx, parseSchedule, scheduleNext } from "./serviceTypes.ts";
 import type { TurnHandle } from "./serviceTypes.ts";
 import type { createSessionsApi } from "./sessions.ts";
@@ -26,6 +27,7 @@ export interface SchedulerContext {
   /** Set by close(), so it is read through getter and setter. */
   stopped: boolean;
   startTurn: RunControlApi["startTurn"];
+  readonly setup: { benchRunning: () => boolean };
   waitForRun: RunControlApi["waitForRun"];
   autonomyState: FaradayService["autonomyState"];
   reminderListeners: ReadonlySet<ReminderListener>;
@@ -42,8 +44,8 @@ export function createJob(ctx: SchedulerContext, input: {
   mode?: RunMode;
   kind?: "reminder";
 }): JobRecord {
-  const title = input.title.trim();
-  const prompt = input.prompt.trim();
+  const title = input.title?.trim();
+  const prompt = input.prompt?.trim();
   if (!title || !prompt) throw new Error("A job needs a title and a prompt.");
   const defaults = resolveRunDefaults(ctx.config.config.harness, input);
   if (defaults.access === "full" && input.confirmFull !== FULL_ACCESS_PHRASE) {
@@ -77,6 +79,13 @@ export function updateJob(ctx: SchedulerContext, id: string, patch: Partial<JobR
     throw new Error(`Type exactly "${FULL_ACCESS_PHRASE}" to use Full access for a job.`);
   }
   const now = nowUnix();
+  if (current.watch) {
+    if (patch.schedule !== undefined) throw new Error("To change how often a watch looks, delete it and set it up again.");
+    if (patch.access === "full") throw new Error("A watch cannot use Full access.");
+    // Turned on again, it gets a fresh count of failures and tasks, and looks soon.
+    if (patch.enabled === true && !current.enabled) patch = { ...patch, lastStatus: "watching", watch: { ...current.watch, fails: 0, fired: [], nextCheckAt: 0 } };
+    if (patch.lastStatus === "seen") patch = { ...patch, lastStatus: current.lastStatus, watch: { ...current.watch, unseen: false } };
+  }
   const schedule = patch.schedule !== undefined ? parseSchedule(patch.schedule, now) : current.schedule;
   const updated = ctx.store.updateJob(id, {
     ...patch,
@@ -98,6 +107,7 @@ export function runJobNow(ctx: SchedulerContext, id: string): TurnHandle {
   const job = ctx.store.getJob(id);
   if (!job) throw new Error("Job not found.");
   if (job.kind === "reminder") throw new Error("This is a reminder. It has nothing to run.");
+  if (job.kind === "watch") throw new Error("This is a watch. Use Check now on the Automate page.");
   if (job.prompt.trim() === MONITOR_PROMPT) return ctx.ops.startMonitorRun(job);
   const workspaceId = job.workspaceId || ctx.store.listWorkspaces()[0]?.id;
   if (!workspaceId) throw new Error("Add a workspace before running a job.");
@@ -125,6 +135,7 @@ export function startScheduler(ctx: SchedulerContext): void {
 }
 
 export function schedulerTick(ctx: SchedulerContext): void {
+  ctx.config.refresh();
   if (ctx.stopped) return;
   const now = nowUnix();
   // Reminders start nothing, so the STOP switch does not hold them back.
@@ -133,8 +144,11 @@ export function schedulerTick(ctx: SchedulerContext): void {
   }
   if (ctx.autonomyState().stopped) return;
   ctx.runners.tick();
+  // No run can start during a model benchmark, so due jobs keep their time and start on a later tick.
+  if (ctx.setup.benchRunning()) return;
+  checkDueWatches(ctx);
   for (const job of ctx.store.dueJobs(now)) {
-    if (job.kind === "reminder") continue;
+    if (job.kind) continue;
     try {
       const workspaceId = job.workspaceId || ctx.store.listWorkspaces()[0]?.id;
       if (!workspaceId) {
@@ -163,5 +177,9 @@ export function createSchedulerApi(ctx: SchedulerContext) {
     runJobNow: bindCtx(ctx, runJobNow),
     startScheduler: bindCtx(ctx, startScheduler),
     schedulerTick: bindCtx(ctx, schedulerTick),
+    createWatch: bindCtx(ctx, createWatch),
+    checkWatch: bindCtx(ctx, checkWatch),
+    watchesSettled: bindCtx(ctx, watchesSettled),
+    watchSources: bindCtx(ctx, watchSources),
   };
 }

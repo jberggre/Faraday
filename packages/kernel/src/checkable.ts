@@ -5,7 +5,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 
 /** Writing and data, never code. */
-const DOCUMENT = /\.(txt|md|markdown|rst|csv|tsv|log|rtf|docx?|odt|pdf)$/i;
+const DOCUMENT = /\.(txt|md|markdown|rst|csv|tsv|log|rtf|docx?|docm|xlsx?|xlsm|odt|pdf)$/i;
 const PROJECT_FILES = ["pytest.ini", "pyproject.toml", "Cargo.toml", "go.mod"];
 const TEST_FILE = /^test_.*\.py$|_test\.(py|go)$|\.(test|spec)\.(mjs|cjs|js|ts|tsx|jsx)$/;
 

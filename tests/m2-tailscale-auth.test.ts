@@ -55,7 +55,8 @@ test("parseAllowedHosts strips ports, lowercases, and ignores wildcards", () => 
 
 test("Host check allows exact FARADAY_ALLOWED_HOSTS and rejects unknown hosts and wildcards", async () => {
   const server = await startTestServer("faraday.tailnet.ts.net:443, *.wildcard.ts.net");
-  const auth = { Authorization: `Bearer ${server.token}` };
+  // From another name only a paired device's key works, and only through Tailscale, which states who is asking.
+  const auth = { Authorization: `Bearer ${server.service.registry.createPairing("laptop", "node").token}`, "Tailscale-User-Login": "owner@example.com" };
 
   const allowed = await httpGet(server.port, "/api/health", { ...auth, Host: "FARADAY.tailnet.ts.net:3213" });
   assert.equal(allowed.status, 200);
@@ -87,24 +88,27 @@ test("paired device token hashes secret, authenticates API, and fails after revo
   assert.equal("tokenHash" in pairing.device, false);
 
   // Valid paired device token authenticates /api/ledger/pools over allowed Tailscale host
-  const okRes = await httpGet(server.port, "/api/ledger/pools", {
+  const okRes = await httpGet(server.port, "/api/phone/state", {
     Host: "faraday.tailnet.ts.net",
     Authorization: `Bearer ${pairing.token}`,
+    "Tailscale-User-Login": "owner@example.com",
   });
   assert.equal(okRes.status, 200);
 
   // Wrong token returns 401
-  const badRes = await httpGet(server.port, "/api/ledger/pools", {
+  const badRes = await httpGet(server.port, "/api/phone/state", {
     Host: "faraday.tailnet.ts.net",
     Authorization: "Bearer wrong-token",
+    "Tailscale-User-Login": "owner@example.com",
   });
   assert.equal(badRes.status, 401);
 
   // Revoke immediately blocks token
   server.service.registry.revokeDevice(pairing.device.id);
-  const revokedRes = await httpGet(server.port, "/api/ledger/pools", {
+  const revokedRes = await httpGet(server.port, "/api/phone/state", {
     Host: "faraday.tailnet.ts.net",
     Authorization: `Bearer ${pairing.token}`,
+    "Tailscale-User-Login": "owner@example.com",
   });
   assert.equal(revokedRes.status, 401);
 });

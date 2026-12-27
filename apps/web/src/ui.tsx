@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { JobSchedule } from "@faraday/protocol";
 
@@ -172,6 +173,15 @@ export function Modal({
   onClose: () => void;
   wide?: boolean;
 }) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") close.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   return (
     <div className="fa-modal-scrim" role="presentation" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className={`fa-modal ${wide ? "fa-modal-wide" : ""}`} role="dialog" aria-modal="true" aria-label={title}>
@@ -237,6 +247,29 @@ function renderInlineMd(line: string, keyPrefix: string): ReactNode[] {
   });
 }
 
+/** Puts the text on the clipboard. Browsers only allow that on this computer's own page or over https. */
+export function CopyButton({ text, label, className = "" }: { text: string; label: string; className?: string }) {
+  const [said, setSaid] = useState<"Copy" | "Copied" | "Copy failed">("Copy");
+  useEffect(() => {
+    if (said === "Copy") return;
+    const timer = setTimeout(() => setSaid("Copy"), 2000);
+    return () => clearTimeout(timer);
+  }, [said]);
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setSaid("Copied");
+    } catch {
+      setSaid("Copy failed");
+    }
+  };
+  return (
+    <button type="button" className={`fa-copy ${className}`} aria-label={label} title={label} onClick={() => void copy()}>
+      {said}
+    </button>
+  );
+}
+
 export function MarkdownText({ text }: { text: string }) {
   const parts = text.split(/```/);
   return (
@@ -246,15 +279,20 @@ export function MarkdownText({ text }: { text: string }) {
           const lines = part.split("\n");
           const first = lines[0]?.trim();
           const hasLang = first && !first.includes(" ") && first.length < 16;
-          const code = hasLang ? lines.slice(1).join("\n") : part;
+          // Blank lines go, the first line's indent stays.
+          const code = (hasLang ? lines.slice(1).join("\n") : part).replace(/^\s*\n|\s+$/g, "");
           return (
-            <pre key={index} className="fa-code">
-              {hasLang && <span className="fa-code-lang">{first}</span>}
-              <code>{code.trim()}</code>
-            </pre>
+            <div key={index} className="fa-code-wrap">
+              <pre className="fa-code">
+                {hasLang && <span className="fa-code-lang">{first}</span>}
+                <code>{code}</code>
+              </pre>
+              <CopyButton className="fa-copy-code" text={code} label="Copy this code" />
+            </div>
           );
         }
-        const lines = part.split("\n");
+        // Blank lines beside a code block would show as a gap on top of the block's own spacing.
+        const lines = part.replace(/^\n+|\n+$/g, "").split("\n");
         const nodes: ReactNode[] = [];
         let i = 0;
         while (i < lines.length) {

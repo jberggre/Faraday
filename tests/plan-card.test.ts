@@ -110,12 +110,12 @@ test("the dropped-verify note appears only when the plan records one", () => {
 });
 
 test("buttons: edit, remove and approve only while proposed; cancel stays available while approved or running", () => {
-  assert.deepEqual(buttonsFor("proposed"), { edit: true, remove: true, approve: true, reject: true });
+  assert.deepEqual(buttonsFor("proposed"), { edit: true, remove: true, approve: true, reject: true, retry: false });
   for (const state of ["approved", "running"] as const) {
-    assert.deepEqual(buttonsFor(state), { edit: false, remove: false, approve: false, reject: true }, state);
+    assert.deepEqual(buttonsFor(state), { edit: false, remove: false, approve: false, reject: true, retry: false }, state);
   }
   for (const state of ["rejected", "done", "failed"] as const) {
-    assert.deepEqual(buttonsFor(state), { edit: false, remove: false, approve: false, reject: false }, state);
+    assert.deepEqual(buttonsFor(state), { edit: false, remove: false, approve: false, reject: false, retry: state !== "done" }, state);
   }
 });
 
@@ -188,4 +188,9 @@ test("providerOptions includes local as This computer (local) and preserves unkn
   assert.deepEqual(custom[0], { value: "custom-provider", label: "custom-provider" });
   assert.equal(custom.length, known.length + 1);
   assert.ok(custom.some((option) => option.value === "local" && option.label === "This computer (local)"));
+});
+
+test("while a retry runs, the earlier Stopped message is not shown", () => {
+  const view = planCardView({ ...plan(), state: "running" }, { status: "stopped", reason: "old" });
+  assert.equal(view.lastRun, null);
 });

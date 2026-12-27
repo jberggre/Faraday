@@ -2,7 +2,8 @@
 // (repeatable cycles with an exit condition). Both use the same store, STOP
 // switch, budgets, check-ins and receipts.
 
-import { scheduleNext } from "./serviceTypes.ts";
+import { hasReadMail } from "./mail/tools.ts";
+import { parseSchedule, scheduleNext } from "./serviceTypes.ts";
 import type {
   AccessMode,
   AutonomyState,
@@ -71,21 +72,6 @@ function clampInt(value: unknown, low: number, high: number, fallback: number): 
   return typeof value === "number" && Number.isFinite(value) ? Math.max(low, Math.min(high, Math.floor(value))) : fallback;
 }
 
-function parseRunnerSchedule(input: unknown, fallbackNow = nowUnix()): JobSchedule | undefined {
-  if (typeof input !== "object" || input === null) return undefined;
-  const raw = input as Record<string, unknown>;
-  if (raw.kind === "once") {
-    const at = typeof raw.at === "number" ? raw.at : fallbackNow + 3600;
-    return { kind: "once", at };
-  }
-  if (raw.kind === "every") {
-    return { kind: "every", minutes: clampInt(raw.minutes, 1, 10080, 60) };
-  }
-  if (raw.kind === "daily") return { kind: "daily", time: typeof raw.time === "string" ? raw.time : "09:00" };
-  if (raw.kind === "hourly") return { kind: "hourly" };
-  return undefined;
-}
-
 function nextRunFor(schedule: JobSchedule, from: number): number | undefined {
   if (schedule.kind === "once" || schedule.kind === "weekly") return scheduleNext(schedule, from);
   if (schedule.kind === "every") return from + Math.max(1, Math.floor(schedule.minutes)) * 60;
@@ -130,7 +116,7 @@ export class RunnerManager {
     const harness = this.deps.config.config.harness;
     const defaults = resolveRunDefaults(harness, input);
     const now = nowUnix();
-    const schedule = parseRunnerSchedule(input.schedule, now);
+    const schedule = input.schedule === undefined || input.schedule === null ? undefined : parseSchedule(input.schedule, now);
     const title = (input.title?.trim() || objective.slice(0, 64)).slice(0, 120);
     if (defaults.access === "full" && input.confirmFull !== FULL_ACCESS_PHRASE) {
       throw new Error(`Type exactly "${FULL_ACCESS_PHRASE}" to use Full access for a mission or loop.`);
@@ -392,7 +378,10 @@ export class RunnerManager {
           return;
         }
         const text = result.text.trim();
-        const progress = [...latest.progress, text.slice(0, 600) || "(no text)"].slice(-40);
+        // The record of a mission outlives its chat, so it takes no words from a chat that has read mail.
+        const mail = hasReadMail(this.deps.store, sessionId);
+        const report = mail ? "This turn's report is in the chat, which has read mail or calendar entries." : text.slice(0, 600) || "(no text)";
+        const progress = [...latest.progress, report].slice(-40);
         const nextTurns = latest.turns + 1;
         const nextIterations = latest.kind === "loop" ? latest.iterations + 1 : latest.iterations;
         const updated = this.deps.store.updateRunner(id, { turns: nextTurns, iterations: nextIterations, progress }) ?? latest;
@@ -403,7 +392,7 @@ export class RunnerManager {
         });
         const exit = /^\s*(?:EXIT|MISSION COMPLETE)\s*:\s*(.+)$/im.exec(text);
         if (exit) {
-          this.finish(updated, "done", exit[0].trim().slice(0, 200));
+          this.finish(updated, "done", mail ? "it reported that it was complete" : exit[0].trim().slice(0, 200));
           return;
         }
         if (updated.kind === "loop" && updated.iterations >= updated.maxIterations) {

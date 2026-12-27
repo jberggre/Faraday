@@ -586,7 +586,7 @@ test("golden 7: a run whose tool outputs overflow the context trims old outputs 
   const newest = toolOutputs[toolOutputs.length - 1];
   assert.ok(newest && !String(newest.content).startsWith("[earlier output omitted:"), "the newest tool output survives the trim");
   assert.equal(last[0].role, "system", "the system prompt is first");
-  assert.ok(last.some((message) => message.role === "user" && message.content === "Read the big files."), "the goal stays");
+  assert.ok(last.some((message) => message.role === "user" && String(message.content).endsWith("\n\nRead the big files.")), "the goal stays");
   assert.ok(last.some((message) => message.role === "user" && String(message.content).includes("Your notes from earlier in this job")), "the notes are kept");
 });
 

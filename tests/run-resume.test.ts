@@ -84,7 +84,7 @@ test("a task that ran out of time picks up where it stopped when sent again, and
   assert.equal(second.status, "done", second.error);
   assert.equal(env.timesRun(), 1, "the backup ran once in total");
   const firstRequest = env.requests[2].messages.at(-1)?.content ?? "";
-  assert.ok(firstRequest.startsWith(PROMPT));
+  assert.ok(firstRequest.includes(`]\n\n${PROMPT}`));
   assert.match(firstRequest, /Already done, do not repeat:\n- \d\d:\d\d run_command: echo backup >> ran\.txt.*saved-backup-1/);
   assert.match(env.requests[3].messages.at(-1)?.content ?? "", /NOT RUN AGAIN.*saved-backup-1/s);
   const events = env.service().store.listEvents(chat);

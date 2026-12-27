@@ -122,3 +122,9 @@ export async function removePlanStep(id: string, stepId: string): Promise<Routed
   const res = await apiDelete<{ plan: RoutedPlan }>(`/plans/${id}/steps/${stepId}`);
   return res.plan;
 }
+
+/** Puts a stopped plan back up for approval with only its unfinished parts. */
+export async function retryPlan(id: string): Promise<RoutedPlan> {
+  const res = await apiPost<{ plan: RoutedPlan }>(`/plans/${id}/retry`);
+  return res.plan;
+}

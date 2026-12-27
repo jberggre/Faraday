@@ -8,10 +8,11 @@ import { apiGet, apiPost } from "./api.ts";
 interface SuggestionView {
   id: string;
   area: string;
+  topic: string;
   title: string;
   why: string;
   offer: string;
-  maker: "none" | "files" | "code" | "design";
+  maker: "none" | "files" | "code" | "design" | "message" | "reminder" | "tidy" | "list";
   facts: string[];
   factKeys: string[];
   status: "proposed" | "drafting" | "ready" | "failed";
@@ -25,6 +26,10 @@ interface SuggestionsBody {
   sources: Array<{ id: string; label: string; reads: string; on: boolean }>;
   autoDrafts: Array<{ id: string; label: string; on: boolean }>;
   proposedFacts: string[];
+  /** Used suggestions that can still be undone. */
+  used: Array<{ id: string; title: string; note: string }>;
+  /** Kinds Faraday has stopped offering for a while, after two times No thanks. */
+  quiet: string[];
 }
 
 interface DraftFile {
@@ -39,7 +44,13 @@ const USE_NOTE = {
   files: "Use it copies this to your Faraday Drafts folder. Nothing is run or installed.",
   design: "Use it copies the designs to your Faraday Drafts folder. Nothing is printed or put on the website.",
   code: "Use it saves the changes as a separate branch in the project. Your current files stay as they are.",
+  message: "Use it copies the message to your Faraday Drafts folder. Faraday sends nothing.",
+  reminder: "Use it sets this reminder. You can undo it.",
+  tidy: "Use it moves exactly the files listed here. Nothing is deleted, and you can undo it.",
+  list: "Use it copies the list and the spreadsheet to your Faraday Drafts folder.",
 };
+/** Written by fixed rules, so there is nothing to ask a model to change. */
+const FIXED = new Set(["reminder", "tidy", "list"]);
 
 function DraftView({ id, notify }: { id: string; notify: NotifyFn }) {
   const [files, setFiles] = useState<DraftFile[] | null>(null);
@@ -73,6 +84,8 @@ function DraftView({ id, notify }: { id: string; notify: NotifyFn }) {
 function SuggestionItem({ s, busy, working, act, notify }: { s: SuggestionView; busy: boolean; working: boolean; act: (id: string, action: string, body?: Record<string, unknown>) => Promise<void>; notify: NotifyFn }) {
   const [open, setOpen] = useState(false);
   const [change, setChange] = useState<string | null>(null);
+  const [answer, setAnswer] = useState("");
+  const asks = s.topic.startsWith("message:reply:");
   const badge = s.status === "ready" ? <Badge tone="ok">Draft ready</Badge> : s.status === "drafting" ? <Badge tone="warn">Making a draft</Badge> : <Badge>{s.area}</Badge>;
   return (
     <Card title={s.title} subtitle={s.why} actions={badge}>
@@ -102,17 +115,24 @@ function SuggestionItem({ s, busy, working, act, notify }: { s: SuggestionView; 
           <div className="fa-card-actions">
             {!open && <Button variant="primary" size="sm" onClick={() => setOpen(true)}>Look at the draft</Button>}
             {open && <Button variant="primary" size="sm" disabled={busy} onClick={() => void act(s.id, "use")}>Use it</Button>}
-            {open && <Button variant="ghost" size="sm" disabled={busy} onClick={() => setChange("")}>Change it</Button>}
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => void act(s.id, "discard")}>Discard</Button>
+            {open && !FIXED.has(s.maker) && <Button variant="ghost" size="sm" disabled={busy} onClick={() => setChange("")}>Change it</Button>}
+            {open && <Button variant="ghost" size="sm" disabled={busy} onClick={() => void act(s.id, "later")}>Not now</Button>}
+            <Button variant="ghost" size="sm" disabled={busy} onClick={() => void act(s.id, "discard")}>No thanks</Button>
           </div>
         )}
         {(s.status === "proposed" || s.status === "failed") && s.maker === "design" && !s.factKeys.some((key) => key.startsWith("file:")) && (
           <p className="fa-small fa-muted">Making these searches the web for the title above, unless it is about a private project.</p>
         )}
+        {(s.status === "proposed" || s.status === "failed") && asks && (
+          <div className="fa-stack-sm">
+            <label className="fa-small" htmlFor={`answer-${s.id}`}>What do you want to answer?</label>
+            <textarea id={`answer-${s.id}`} rows={2} value={answer} placeholder="For example: yes, one table please" onChange={(e) => setAnswer(e.target.value)} /> {/* placeholder-ok */}
+          </div>
+        )}
         {(s.status === "proposed" || s.status === "failed") && (
           <div className="fa-card-actions">
-            <Button variant="primary" size="sm" disabled={busy || working} onClick={() => void act(s.id, "accept")}>
-              {s.status === "failed" ? "Try again" : s.maker === "none" ? "Write me the steps" : "Make a draft"}
+            <Button variant="primary" size="sm" disabled={busy || working || (asks && answer.trim() === "")} onClick={() => void act(s.id, "accept", asks ? { text: answer } : undefined)}>
+              {s.status === "failed" ? "Try again" : s.maker === "none" ? "Write me the steps" : s.maker === "message" ? "Write it" : "Make a draft"}
             </Button>
             <Button variant="ghost" size="sm" disabled={busy} onClick={() => void act(s.id, "later")}>Not now</Button>
             <Button variant="ghost" size="sm" disabled={busy} onClick={() => void act(s.id, "never")}>Never suggest this</Button>
@@ -165,6 +185,12 @@ export function SuggestionsCard({ notify }: { notify: NotifyFn }) {
     <div className="fa-stack">
       {data.suggestions.map((s) => <SuggestionItem key={s.id} s={s} busy={busy} working={working} act={act} notify={notify} />)}
 
+      {data.used?.map((done) => (
+        <Card key={done.id} title={done.title} subtitle={done.note} actions={<Button variant="ghost" size="sm" disabled={busy} onClick={() => void act(done.id, "undo")}>Undo</Button>}>
+          <span />
+        </Card>
+      ))}
+
       {data.proposedFacts.length > 0 && (
         <Card title="Is this right?" subtitle="These facts help Faraday find better ways to help you. Edit them, one per line, then save.">
           <div className="fa-stack-sm">
@@ -189,6 +215,7 @@ export function SuggestionsCard({ notify }: { notify: NotifyFn }) {
                 <input type="checkbox" checked={source.on} disabled={busy} onChange={(e) => void post("/suggestions/sources", { id: source.id, on: e.target.checked })} /> <strong>{source.label}.</strong> {source.reads}.
               </label>
             ))}
+            {data.quiet?.length > 0 && <p className="fa-small fa-muted">You said no thanks twice to {data.quiet.join(" and ")}, so I have stopped offering that for a month.</p>}
             <p className="fa-small fa-muted">Read on this computer by the local model only, and nothing from your files goes to the internet. I do not read your photos or mail. Turning off Your files also deletes what I noted from them.</p>
           </div>
         </details>

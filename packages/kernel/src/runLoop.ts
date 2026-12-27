@@ -3,7 +3,11 @@
 // at the moment of use, so settings changed while a run is in flight are seen by that run.
 
 import { afterNudge, promisesStep } from "./narration.ts";
-import { KEEPS_AFTER_CHAT, relatedFacts } from "./remember.ts";
+import { KEEPS_AFTER_CHAT } from "./remember.ts";
+import type { MailDesk } from "./mail/account.ts";
+import { mailToolNames } from "./mail/tools.ts";
+import { CHAT_SEARCH_TOOL, hasSearchableChats } from "./chatSearch.ts";
+import { chatMemory } from "./chatMemory.ts";
 import { readPictureSettings } from "./pictureComfy.ts";
 import { falsePictureClaim, NO_PICTURE_LINE } from "./pictureClaims.ts";
 import { BROWSER_TOOL_NAMES } from "./webBrowser/tools.ts";
@@ -11,6 +15,8 @@ import { readBrowserSettings } from "./webBrowser/settings.ts";
 import { probeSandbox } from "@faraday/sys";
 import type { Action, AgentRole, ApprovalDecision, KnowledgeDoc, PolicyVerdict, RunMode } from "@faraday/protocol";
 import { newId, nowUnix } from "@faraday/protocol";
+import { looseLines } from "./loosePasswords.ts";
+import { noteKeeps, screenPerson, unattendedRuns } from "./askWords.ts";
 import { checkOutbound, policyOf, redactModelMessages } from "./fenceFloor.ts";
 import { takeGpuTurn } from "./gpuTurns.ts";
 import { createGuard, observeToolCall } from "./loopGuard.ts";
@@ -18,7 +24,7 @@ import { createRepeatBreaker } from "./repeatBreaker.ts";
 import { AFTER_DECISION, DECISION_AGAIN, DECISION_MAX_TOKENS, REPEAT_REASON, beginDecision, readDecision, repeatError, stuckError, stuckOn, stuckReason } from "./backAndForth.ts";
 import type { RunGuard } from "./loopGuard.ts";
 import { capToolResult, compileContext, estimateTokens, messagesTokens, modelWindowFor, stubOlderToolResults, trimToBudget } from "./context.ts";
-import { ModelUnavailableError, NO_MODEL_MESSAGE, mainLocalAdapter } from "./models.ts";
+import { ModelUnavailableError, mainLocalAdapter, noModelMessage } from "./models.ts";
 import type { ModelAdapter, ModelGateway, ModelMessage, ModelResponse, ModelToolSpec } from "./models.ts";
 import { agentsForJob, defaultAgents } from "./config.ts";
 import type { ConfigStore } from "./config.ts";
@@ -30,9 +36,9 @@ import type { createSkillsApi } from "./skills.ts";
 import type { createToolCallsApi } from "./toolCalls.ts";
 import type { createRunControlApi } from "./runControl.ts";
 import type { FaradayService } from "./service.ts";
-import { createPace, createReadLog, endCall, readResult, startCall, trimLimits, waitText } from "./runPace.ts";
+import { createPace, measuredScale, createReadLog, endCall, readResult, startCall, trimLimits, waitText } from "./runPace.ts";
 import { BAD_CALL_NOTE, BAD_CALL_RETRIES, BAD_CALL_SHOWN, badCallFailure, isBadToolCall } from "./badToolCall.ts";
-import { LOST_STEPS_MAX, lostStep, lostToThinking, ranOutOfTime } from "./thinking.ts";
+import { LOST_STEPS_MAX, lostStep, lostToThinking, noAnswerInTime, ranOutOfTime } from "./thinking.ts";
 import { NOTES_MAX_TOKENS, answerRepeat, applyNotes, askNotes, createGivenLog, createRunNotes, planNotes } from "./runNotes.ts";
 import { READ_ONLY_TOOLS, bindCtx, stableJson } from "./serviceTypes.ts";
 import type { TurnResult } from "./serviceTypes.ts";
@@ -41,9 +47,15 @@ import { assertMaySend, isLocalModel } from "./reach.ts";
 import { attachedContext, summarizedAway } from "./attachedContext.ts";
 import { ownRulesForRun, projectRulesBlock, projectRulesForRun } from "./projectRules.ts";
 import { join } from "node:path";
-import { isPersonalChat, staysLocal } from "./reachRun.ts";
+import { isPersonalChat, projectOnlyRuns, staysLocal } from "./reachRun.ts";
 import { helperUnavailableNote } from "./helperAsk.ts";
 import type { ResumePlan } from "./runResume.ts";
+import { codeNote } from "./doneNote.ts";
+import { AUTO_CHECKS_MAX, AUTO_CHECK_CHARS, autoFailedRequest, autoPassedLine, couldNotTest, projectTestCommand } from "./autoCheck.ts";
+import { offerFor } from "./offerTools.ts";
+import { profileFor, type SpeedSwitch } from "./modelProfile.ts";
+import { officeNote } from "./officeTools.ts";
+import { addedCheck, addedForModel, hasAdded, missingFiles, missingNote, takeAdded } from "./midRun.ts";
 import { REPLY_MAX_TOKENS, WARN_STEPS, readReport, reportRequest, stepLimitError, stepsLeftNote, unfinishedReport } from "./stepLimit.ts";
 import type { StepReport } from "./stepLimit.ts";
 
@@ -58,6 +70,7 @@ export interface RunLoopContext {
   readonly config: ConfigStore;
   readonly gateway: ModelGateway;
   readonly tools: Map<string, ToolDefinition>;
+  readonly mail: MailDesk;
   readonly mcp: McpManager;
   /** Read live from the class: the set is cleared and filled while runs stop. */
   readonly cancelledRuns: Set<string>;
@@ -103,7 +116,7 @@ export function recordRunGuards(ctx: RunLoopContext, state: { runId: string; las
   });
 }
 
-export async function executeRun(ctx: RunLoopContext, runId: string, options: { autonomous?: boolean; model?: string; allowDemo?: boolean; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision> }, requestedSkills: string[] = []): Promise<TurnResult> {
+export async function executeRun(ctx: RunLoopContext, runId: string, options: { autonomous?: boolean; model?: string; allowDemo?: boolean; noGrants?: boolean; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision> }, requestedSkills: string[] = []): Promise<TurnResult> {
   const run = ctx.store.getRun(runId);
   if (!run) throw new Error("Run not found.");
   const sessionId = run.sessionId;
@@ -122,6 +135,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     privateMode: run.route === "private" || workspace.private,
     autonomous: Boolean(options.autonomous),
     approvalHandler: options.approve,
+    noGrants: Boolean(options.noGrants),
     finalText: "",
     halted: false,
     /** Set by a tool whose failure is for the owner: the run ends with this line. */
@@ -136,6 +150,8 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     lastModelMetricId: undefined as string | undefined,
     resume: null as ResumePlan | null,
   };
+  if (state.noGrants) projectOnlyRuns.add(runId);
+  if (state.autonomous) unattendedRuns.add(runId);
 
   try {
     if (state.privateMode && state.route !== "private") state.route = "private";
@@ -146,9 +162,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       if (!isLocalModel(resolved.adapter)) throw new Error(`This chat has seen your own files or was used on "This computer only", so it only uses models on this computer, and ${resolved.adapter.model} runs online. Pick a local model, or start a new chat.`);
     }
     if (ctx.gateway.isUnaskedDemo(resolved, options.allowDemo)) {
-      const main = mainLocalAdapter(ctx.config.config.models);
-      if (state.privateMode && !isLocalModel(main)) throw new Error(`Not sent: ${main.model} does not run on this computer, and this chat may only use a model that does. Pick one in Settings.`);
-      throw new Error(NO_MODEL_MESSAGE);
+      throw new Error(noModelMessage(ctx.config.config.models, state.privateMode || state.route === "private" || staysLocal(ctx.store, sessionId)));
     }
     let adapter: ModelAdapter = resolved.adapter;
     const explanation = resolved.explanation;
@@ -163,6 +177,10 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     });
 
     const agent = pickAgentForMode(ctx, state.mode);
+    // This model's own settings, and what this run has to do with. Both are fixed here for the whole run.
+    const profile = adapter.kind === "local" ? profileFor(ctx.config.config.models, adapter.model) : {};
+    const speed = (name: SpeedSwitch): boolean => profile.speed?.includes(name) === true;
+    const offer = offerFor([...ctx.store.listEvents(sessionId).filter((ev) => ev.type === "turn.started").map((ev) => String(ev.data.prompt ?? ev.data.text ?? "")), state.prompt], workspace.path);
     const activeSkills = ctx.store.listSkills().filter((skill) => {
       if (skill.status !== "active" || skill.enabled === false) return false;
       const explicit = state.skills.includes(skill.name);
@@ -186,18 +204,23 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     const pictureNames = (state.mode === "build" || state.mode === "ask") && readPictureSettings(ctx.config.configDir).enabled ? ["make_picture"] : [];
     // The browser's tools are offered only while the owner has it switched on, and never to a private session.
     const browserNames = !state.privateMode && readBrowserSettings(ctx.config.dataDir).enabled ? BROWSER_TOOL_NAMES : [];
-    const requestedTools = [...agent.tools.filter((name) => ctx.tools.has(name)), ...mcpToolNames, ...browserNames, ...pictureNames];
-    const allowedTools = new Set(requestedTools.filter((name) => !(state.privateMode && name === "delegate")));
+    // Mail and calendar are only offered to a model on this computer, and only what is connected.
+    const mailNames = (state.mode === "build" || state.mode === "ask") && isLocalModel(adapter) ? mailToolNames(ctx.mail) : [];
+    // Earlier chats too: for a model on this computer, in a run the owner started, by a role that may search memory.
+    // Looked up once, so the list stays the same for the whole run.
+    const chatNames = (state.mode === "build" || state.mode === "ask") && !state.autonomous && isLocalModel(adapter) && agent.tools.includes("memory_search") && hasSearchableChats(ctx.store, sessionId) ? [CHAT_SEARCH_TOOL] : [];
+    const requestedTools = [...agent.tools.filter((name) => ctx.tools.has(name)), ...mcpToolNames, ...browserNames, ...pictureNames, ...mailNames, ...chatNames];
+    const allowedTools = new Set(requestedTools.filter((name) => !(state.privateMode && name === "delegate") && !(name === "watch" && !offer.watch) && !profile.toolsOff?.includes(name)));
     const toolSpecs = [...allowedTools]
       .map((name) => ctx.tools.get(name))
       .filter((tool): tool is ToolDefinition => Boolean(tool))
-      .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+      .map((tool) => ({ name: tool.name, description: tool.description + (offer.office ? officeNote(tool.name) : ""), parameters: tool.parameters }));
 
-    const priorEvents = ctx.store.listEvents(sessionId).filter((ev) => ev.runId !== runId);
+    const remembered = chatMemory(ctx.store.listEvents(sessionId).filter((ev) => ev.runId !== runId), ctx.store.listFacts(2000).filter((fact) => mayGo(fact.text)), state.prompt, isLocalModel(adapter));
+    const priorEvents = remembered.events;
     const modelRoom = resolved.modelWindow ?? (adapter.kind === "local" ? ctx.config.config.models.localContextWindow : modelWindowFor(adapter.model));
     const attached = await attachedContext(ctx.config.dataDir, adapter, modelRoom, priorEvents, ctx.store.listEvents(sessionId).filter((ev) => ev.runId === runId));
     const history = attached.history;
-    const memories = ctx.store.listFacts(2000).filter((fact) => isLocalModel(adapter) || (fact.privacy !== "private" && mayGo(fact.text)));
     // An earlier attempt at this work that stopped early: tell the model what is already done.
     state.resume = planResume(ctx.store, ctx.tools, run, { workspacePath: workspace.path, autonomous: state.autonomous, hosted: !isLocalModel(adapter) });
     // What an earlier attempt in a private chat got back now sits in this chat too.
@@ -207,7 +230,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     if (state.resume) {
       const kept = state.resume.held.size;
       const repeat = kept === 0 ? "" : kept === 1 ? " It won't repeat 1 earlier step unless it needs to." : ` It won't repeat ${kept} earlier steps unless it needs to.`;
-      ctx.emitEvent(sessionId, runId, "note", { kind: "resume", text: `Picking up where an earlier attempt stopped.${repeat}`, fromRunIds: state.resume.fromRunIds });
+      ctx.emitEvent(sessionId, runId, "note", { kind: "resume", text: `Picking up where an earlier attempt stopped.${repeat}`, fromRunIds: state.resume.fromRunIds, ...(state.resume.mail ? { mail: true } : {}) });
     }
     // The project's own AGENTS.md or CLAUDE.md: the owner says yes once per text (see projectRules.ts).
     const rulesInput = {
@@ -219,6 +242,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     const projectNotes: string[] = [];
     for (const forRun of [projectRulesForRun, ownRulesForRun]) {
       const rules = await forRun(rulesInput);
+      if (ctx.cancelledRuns.has(runId)) throw new Error("Run cancelled.");
       if (rules.note) ctx.emitEvent(sessionId, runId, "note", { kind: "project-rules", status: rules.status, text: rules.note });
       if (rules.status === "used" && rules.rules) projectNotes.push(projectRulesBlock(rules.rules));
     }
@@ -229,11 +253,16 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       agent,
       mode: state.mode,
       tools: toolSpecs,
-      memories: memories.slice(0, 8),
+      shortToolList: speed("tools-once") || (offer.shortPrompt ?? profile.prompt === "short"),
+      knowledgeLast: speed("library-last"),
+      memories: remembered.facts,
+      summarizedBefore: remembered.summarizedBefore,
+      today: adapter.kind === "demo" ? undefined : new Date(),
+      countScale: measuredScale(adapter.model),
       skills: activeSkills,
       knowledge: knowledgeDocs,
       history,
-      prompt: attached.around([state.prompt, relatedFacts(memories.slice(8), state.prompt), state.resume?.note, noHelper].filter(Boolean).join("\n\n")),
+      prompt: attached.around([state.prompt, state.resume?.note, noHelper].filter(Boolean).join("\n\n")),
       images: attached.images,
       modelWindow: modelRoom,
       compactionThreshold: ctx.config.config.harness.compactionThreshold,
@@ -244,6 +273,8 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       estimatedTokens: compiled.estimatedTokens,
       budgetTokens: compiled.budgetTokens,
       compacted: compiled.compacted,
+      ...(compiled.summarized > 0 ? { summarized: compiled.summarized } : {}),
+      ...(remembered.facts.some((fact) => fact.privacy === "private") ? { localFacts: true } : {}),
       notes: compiled.notes,
       segments: compiled.segmentSizes,
       skills: activeSkills.map((skill) => skill.name),
@@ -289,12 +320,13 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     };
 
     const harness = ctx.config.config.harness;
-    const stepLimit = Math.max(1, Math.min(60, harness.maxSteps));
-    const deadline = Date.now() + harness.turnTimeoutMs;
+    const stepLimit = Math.max(1, Math.min(60, profile.maxSteps ?? harness.maxSteps));
+    const turnMs = profile.turnMinutes ? profile.turnMinutes * 60_000 : harness.turnTimeoutMs;
+    const deadline = Date.now() + turnMs;
     const remainingMs = (): number => deadline + (ctx.ownerWaitMs.get(runId) ?? 0) - Date.now();
-    const timeoutMessage = `Turn timeout reached (${harness.turnTimeoutMs} ms). Finished steps are recorded. Send the same request again, or say continue, and Faraday picks up from there.`;
+    const timeoutMessage = `Turn timeout reached (${turnMs} ms). Finished steps are recorded. Send the same request again, or say continue, and Faraday picks up from there. For a longer reply, raise Turn timeout under Settings.`;
     let report: StepReport | null = null;
-    const pace = createPace();
+    const pace = createPace(adapter.model, sessionId);
     let engine = "";
     const reads = createReadLog();
     const notes = createRunNotes();
@@ -327,13 +359,18 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       let wait = { tokens: 0 } as ReturnType<typeof startCall>;
       const startReading = (): void => {
         // Another engine has read nothing of this yet.
-        if (engine !== adapter.model) pace.sent = [];
+        if (engine && engine !== adapter.model) pace.sent = [];
         engine = adapter.model;
         wait = startCall(pace, adapter.model, outgoing, JSON.stringify(tools));
         if (adapter.kind === "local") ctx.emitEvent(sessionId, runId, "note", { kind: "model", text: `${forNotes ? "Writing down what it learned, to make room. " : ""}${waitText(wait)}${thinks ? " It thinks before it answers, so nothing shows for a while." : ""}`, ...(forNotes ? { notes: true } : {}), ...wait });
       };
       startReading();
       const callStarted = Date.now();
+      /** The longest this one reply may take: the model's own limit, or what is left of the run. */
+      const replyMs = Math.max(1000, Math.min(
+        adapter.kind === "hosted" ? ctx.config.config.models.hostedTimeoutMs : profile.replyTimeoutMs ?? ctx.config.config.models.localTimeoutMs,
+        remainingMs(),
+      ));
       let response: ModelResponse;
       try {
         response = await Promise.race([
@@ -345,10 +382,8 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
               workspace,
               mode: state.mode,
               privateMode: state.privateMode,
-              timeoutMs: Math.max(1000, Math.min(
-                adapter.kind === "hosted" ? ctx.config.config.models.hostedTimeoutMs : ctx.config.config.models.localTimeoutMs,
-                remainingMs(),
-              )),
+              timeoutMs: replyMs,
+              ...(profile.temperature === undefined ? {} : { temperature: profile.temperature }),
               ...(forNotes ? { maxTokens: NOTES_MAX_TOKENS } : maxTokens ? { maxTokens } : {}),
               // Notes are short on purpose, and thinking would count toward their limit.
               ...(forNotes || !think ? { think: false } : {}),
@@ -378,6 +413,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
           const asked = badCalls === 0 ? [...outgoing, { role: "user" as const, content: BAD_CALL_NOTE }] : outgoing;
           return callModel(asked, tools, estimate, forNotes, think, maxTokens, badCalls + 1);
         }
+        if (!ctx.cancelledRuns.has(runId) && ranOutOfTime(error)) throw new Error(noAnswerInTime(adapter, replyMs));
         if (error instanceof ModelUnavailableError && adapter.id !== "demo") {
           throw new Error(`The model ${adapter.model} stopped working partway through: ${detail}. No other model was switched in. Check that the model is still installed and Ollama is running, then press Try again.`);
         }
@@ -407,6 +443,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       endCall(pace, adapter.model, response, estimate, wait.tokens);
       return response;
     };
+    let addedChecked = false;
     for (let step = 0; step < stepLimit && !state.halted; step++) {
       state.stepCount = step + 1;
       if (ctx.stopped) throw new Error("The daemon is shutting down.");
@@ -427,6 +464,14 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
 
       // The last step is kept for a report. A single-step run has no room for one.
       const reporting = step > 0 && (step === stepLimit - 1 || early !== null);
+      // What the owner added meanwhile goes last, so nothing the model has read changes. A report takes nothing new.
+      for (const added of reporting ? [] : takeAdded(ctx.store, runId)) {
+        messages.push({ role: "user", content: addedForModel(added.text), keep: true });
+        held = null;
+        // An earlier yes to sending this chat out did not cover these words.
+        if (!isLocalModel(adapter) && checkOutbound(policyOf(ctx.config.config.privacy), { text: added.text, privateProject: workspace.private, work: true }).blocked) state.fenceApproved = false;
+        ctx.emitEvent(sessionId, runId, "note", { kind: "added-read", id: added.id, text: added.text });
+      }
       if (reporting && !bareReport) {
         // The last change may be the one that solved it. Without a step left to test it, Faraday repeats the run's own check.
         const last = guard.progress.check;
@@ -444,7 +489,20 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
           .filter((m) => m.role === "user" || m.role === "tool" || m.role === "assistant")
           .map((m) => m.content)
           .join("\n");
-        const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: outgoing, privateProject: workspace.private });
+        const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: outgoing, privateProject: workspace.private, work: true });
+        // What the person typed is asked about, with the text itself on the card.
+        const typed = [state.prompt, ...ctx.store.listEvents(sessionId).filter((ev) => ev.type === "turn.started" || (ev.type === "note" && ev.data.kind === "added-read")).map((ev) => String(ev.data.prompt ?? ev.data.text ?? ""))];
+        const screened = typed.map((text) => ({ text, found: screenPerson(policyOf(ctx.config.config.privacy), text) }));
+        const asked = screened.find((entry) => entry.found.kind === "block") ?? screened.find((entry) => entry.found.kind === "ask");
+        // A value typed after the word is never offered for sending, whatever was allowed before.
+        if (asked?.found.kind === "block") throw new Error(`Privacy checks blocked sending content to ${adapter.model}: ${asked.found.reason}`);
+        const paths = new Map(messages.flatMap((m) => (m.toolCalls ?? []).map((call) => [call.id, String(call.arguments.path ?? "")] as const)));
+        const noted = messages.some((m) => m.role === "tool" && (noteKeeps(policyOf(ctx.config.config.privacy), paths.get(m.toolCallId ?? "") ?? "", m.content) || (ctx.config.config.privacy.checks && looseLines(m.content).length > 0)));
+        if (asked || noted) {
+          fence.blocked = true;
+          fence.reason = !asked ? "A note or document that was read may hold a password." : `It says "${asked.found.kind === "ask" ? asked.found.word : ""}".`;
+          fence.findings.push({ rule: "private-keyword", kind: "keyword", sample: asked?.found.kind === "ask" ? asked.found.word : "a password" });
+        }
         if (fence.blocked && !state.fenceApproved) {
           const receiptId = newId("fence");
           ctx.store.addFenceReceipt(receiptId, `model:${adapter.model}`, fence.findings, fence.reason);
@@ -454,9 +512,9 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
             summary: `Send workspace content to hosted model ${adapter.model}`,
             preview: {
               kind: "text",
-              body: `Destination: ${adapter.model}\nPrivacy checks: ${fence.reason}\nFindings:\n${fence.findings.map((f) => `- ${f.rule} (${f.kind}): ${f.sample}`).join("\n")}\n\nData would leave this machine.`,
+              body: `Destination: ${adapter.model}\nPrivacy checks: ${fence.reason}\nFindings:\n${fence.findings.map((f) => `- ${f.rule} (${f.kind}): ${f.sample}`).join("\n")}\n\nData would leave this machine.${asked?.found.kind === "ask" ? `\n\nThe text:\n${asked.text}` : ""}`,
             },
-            effects: { hosts: [adapter.model] },
+            effects: { hosts: [adapter.model], ...(asked ? { onlyOnce: true, sendOrKeep: true } : {}) },
             dataClasses: fence.findings.map((f) => f.rule),
             reversible: false,
             risk: "high",
@@ -495,7 +553,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       // The tools stay on the last step too: they sit at the start of the request, so leaving them out means reading it all again.
       const tools = bareReport && adapter.kind !== "hosted" ? [] : toolSpecs;
       const specTokens = estimateTokens(JSON.stringify(tools));
-      const limits = trimLimits(window, adapter.model, pace);
+      const limits = trimLimits(window, adapter.model, pace, speed("trim-less"));
       // Before anything goes, a local model writes down what it learned from it.
       if (adapter.kind === "local" && !bareReport && specTokens + messagesTokens(messages) > limits.budget) {
         const plan = planNotes(messages, promptIndex, { window, target: limits.target, reserved: specTokens, keep: reads.keep });
@@ -605,6 +663,16 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       if (response.toolCalls.length === 0) {
         // A reply that only describes a step, or is empty, gets one nudge per run before it counts as the final answer.
         const replyText = response.text.trim();
+        // Something was added while this answer was being written: show the answer, then go on with the addition.
+        if (hasAdded(ctx.store, runId) && step < stepLimit - 2) {
+          const said = answerNow(replyText);
+          held = null;
+          if (said) {
+            ctx.emitEvent(sessionId, runId, "assistant.message", { text: said, model: response.model, kind: response.kind });
+            messages.push({ role: "assistant", content: said });
+          }
+          continue;
+        }
         // "I'll remind you" after the reminder was made is the answer, not a step left undone. Asking again would make it twice.
         const kept = ctx.store.listEvents(sessionId).some((event) => event.runId === runId && event.type === "tool.finished" && event.data.ok === true && KEEPS_AFTER_CHAT.has(String(event.data.name)));
         const narrated = !kept && state.mode === "build" && promisesStep(replyText);
@@ -618,9 +686,40 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
           });
           continue;
         }
+        // Something was added mid-job: the first request and the additions are checked once before the answer stands.
+        const added = state.mode === "build" ? ctx.store.listEvents(sessionId).filter((event) => event.runId === runId && event.type === "note" && event.data.kind === "added-read").map((event) => String(event.data.text)) : [];
+        if (added.length > 0 && !addedChecked && step < stepLimit - 2) {
+          addedChecked = true;
+          held = { asked: "check", text: answerNow(replyText), events: ctx.store.listEvents(sessionId).length };
+          if (replyText) messages.push({ role: "assistant", content: response.text });
+          messages.push({ role: "user", content: addedCheck(state.prompt, added, missingFiles(workspace.path, [state.prompt, ...added])), keep: true });
+          continue;
+        }
+        // Build mode: code that nothing has tested since its last change. Faraday runs the project's tests itself.
+        let passedLine = "";
+        let triedTests = false;
+        const command = offer.autoTests && state.mode === "build" && guard.codeState === "untested" ? projectTestCommand(workspace.path) : null;
+        if (command && sandbox.proven && allowedTools.has("run_check") && (guard.autoChecks ?? 0) < AUTO_CHECKS_MAX && step < stepLimit - 2 && remainingMs() > LAST_CHECK_MS) {
+          guard.autoChecks = (guard.autoChecks ?? 0) + 1;
+          triedTests = true;
+          const before = ctx.store.listEvents(sessionId).length;
+          const ran = await ctx.toolCalls.handleToolCall({ id: newId("call"), name: "run_check", arguments: { command } }, { policyCtx, policyArgs: { workspace, sessionId, runId, mode: state.mode, access: state.access, privateMode: state.privateMode, sandboxProven: sandbox.proven, autonomous: state.autonomous } }, toolContext, allowedTools, state);
+          if (ctx.cancelledRuns.has(runId)) throw new Error("Run cancelled.");
+          // Unset when it was not allowed to run. Then the answer stands, with the note that the code is untested.
+          const check = ctx.store.listEvents(sessionId).slice(before).find((event) => event.type === "check.finished" && event.runId === runId);
+          if (check && couldNotTest(String(check.data.output ?? ""))) guard.codeState = "untested";
+          else if (check && check.data.passed === true) passedLine = autoPassedLine(command);
+          else if (check) {
+            const said = answerNow(replyText);
+            held = { asked: "check", text: said, events: ctx.store.listEvents(sessionId).length };
+            if (replyText) messages.push({ role: "assistant", content: response.text });
+            messages.push({ role: "user", content: autoFailedRequest(command, capToolResult(ran.content, AUTO_CHECK_CHARS)) });
+            continue;
+          }
+        }
         // Build mode: edits that no check has run after them get one nudge before the answer is accepted.
         // With no step left before the report, asking would only lose this answer.
-        const unchecked = state.mode === "build" && guard.unverifiedEdit && guard.verifyNudges === 0;
+        const unchecked = state.mode === "build" && guard.unverifiedEdit && guard.verifyNudges === 0 && !triedTests;
         if (unchecked && step < stepLimit - 2) {
           guard.verifyNudges++;
           held = { asked: "check", text: answerNow(replyText), events: ctx.store.listEvents(sessionId).length };
@@ -630,7 +729,10 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
         }
         const answer = answerNow(replyText);
         state.finalText = answer || "(The model returned an empty reply.)";
-        if (unchecked) state.finalText += "\n\nNot tested: this run had no step left to run a check.";
+        if (state.mode === "build" && guard.codeState) state.finalText += `\n\n${codeNote(guard.codeState)}`;
+        else if (passedLine) state.finalText += `\n\n${passedLine}`;
+        const stillMissing = added.length > 0 ? missingFiles(workspace.path, [state.prompt, ...added]) : [];
+        if (stillMissing.length > 0) state.finalText += `\n\n${missingNote(stillMissing)}`;
         // A reply that says a picture was made, in a turn where nothing ran, gets a note saying none was.
         const ran = ctx.store.listEvents(sessionId).some((event) => event.runId === runId && event.type === "tool.finished" && event.data.ok === true);
         if (!ran && allowedTools.has("make_picture") && falsePictureClaim(state.finalText, state.prompt, ctx.store.listArtifacts(sessionId).some((made) => (made.kind as string) === "picture"))) state.finalText += `\n\n${NO_PICTURE_LINE}`;
@@ -731,9 +833,12 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     if (!state.halted && state.finalText === "") {
       const unchecked = state.mode === "build" && guard.unverifiedEdit;
       const failing = early !== null && guard.progress.latest.names.length > 0;
-      const finished = report?.finished === true && !unchecked && !failing;
+      const note = state.mode === "build" ? codeNote(guard.codeState) : "";
+      // "Finished" from the model does not count while the last check of its changes failed.
+      const finished = report?.finished === true && !unchecked && !failing && typeof guard.codeState !== "object";
       const steps = stepsOf(ctx.store.listEvents(sessionId).filter((ev) => ev.runId === runId), ctx.tools, workspace.path);
-      state.finalText = finished && report ? report.text : unfinishedReport(stepLimit, report, [...steps.values()], unchecked, early?.reason);
+      state.finalText = finished && report ? report.text : unfinishedReport(stepLimit, report, [...steps.values()], unchecked, early?.reason, note);
+      if (note && finished) state.finalText += `\n\n${note}`;
       ctx.emitEvent(sessionId, runId, "assistant.message", { text: state.finalText, model: adapter.model, kind: adapter.kind });
       if (!finished) throw new Error(early?.error ?? stepLimitError(stepLimit));
     }
@@ -770,6 +875,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     ctx.cancelledRuns.delete(runId);
     ctx.runCancellations.delete(runId);
     ctx.ownerWaitMs.delete(runId);
+    takeAdded(ctx.store, runId);
     const result: TurnResult = { runId, sessionId, status: "done", text: state.finalText };
     ctx.runControl.resolveRunWaiters(result);
     return result;
@@ -778,6 +884,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     const cancelled = ctx.cancelledRuns.delete(runId);
     ctx.runCancellations.delete(runId);
     ctx.ownerWaitMs.delete(runId);
+    takeAdded(ctx.store, runId);
     const message = error instanceof Error ? error.message : String(error);
     for (const question of ctx.store.listQuestions(60).filter((q) => q.runId === runId && q.status === "pending")) {
       ctx.store.cancelQuestion(question.id);

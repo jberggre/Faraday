@@ -6,6 +6,7 @@ import { lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { FenceFinding } from "@faraday/protocol";
 import { FENCE_CANARIES, classifyForLeaving } from "./fence.ts";
+import { namedWord, wordingGivesSecret, wordsForWork } from "./secretValues.ts";
 
 export interface FencePolicy {
   checks: boolean;
@@ -68,9 +69,11 @@ export interface OutboundCheck {
 
 // The one place outbound text is screened. With checks on it is exactly the classic fence:
 // blocked or allowed, text unchanged. With checks off it never blocks; key values are redacted.
-export function checkOutbound(policy: FencePolicy, input: { text: string; privateProject?: boolean }): OutboundCheck {
+// `work` marks a task's wording or a piece of code, which say "password" all the time: there the shipped words do not
+// block and only a real-looking value does. What a person typed is also screened in askWords.ts. Saved facts and everything else are screened as before.
+export function checkOutbound(policy: FencePolicy, input: { text: string; privateProject?: boolean; work?: boolean }): OutboundCheck {
   if (policy.checks) {
-    const result = classifyForLeaving({ text: input.text, keywords: policy.keywords, privateProject: input.privateProject });
+    const result = input.work ? screenWork(policy, input) : classifyForLeaving({ text: input.text, keywords: policy.keywords, privateProject: input.privateProject });
     return { blocked: result.blocked, reason: result.reason, findings: result.findings, text: input.text };
   }
   const { text, count } = redactSecretValues(input.text);
@@ -81,6 +84,21 @@ export function checkOutbound(policy: FencePolicy, input: { text: string; privat
     findings: [{ rule: "secret-value", kind: "secret", sample: `${count} key value(s) replaced` }],
     text,
   };
+}
+
+function screenWork(policy: FencePolicy, input: { text: string; privateProject?: boolean }): ReturnType<typeof classifyForLeaving> {
+  const found = classifyForLeaving({ text: input.text, keywords: wordsForWork(policy.keywords), privateProject: input.privateProject });
+  const findings = found.findings.filter((finding) => finding.rule !== "password-assignment");
+  const written = wordingGivesSecret(input.text);
+  if (written) findings.push({ rule: "password-value", kind: "secret", sample: "a password or key written out" });
+  if (findings.length === 0) return { findings, blocked: false, reason: "No private content found." };
+  const word = written ? namedWord(input.text) : null;
+  const reason = findings.some((finding) => finding.kind === "secret")
+    ? word ? `A value is written after "${word}", so a secret would leave the machine.` : "A secret pattern would leave the machine."
+    : findings.some((finding) => finding.kind === "keyword")
+      ? "Text matches a private keyword."
+      : "A private path or project would leave the machine.";
+  return { findings, blocked: true, reason };
 }
 
 // Replaces key values in every text file under root, in place. Returns the paths that changed.

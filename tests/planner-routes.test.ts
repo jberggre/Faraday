@@ -1,4 +1,4 @@
-// Plan routes over HTTP against a temp-data-folder daemon: off unless FARADAY_PLANS=1, every route
+// Plan routes over HTTP against a temp-data-folder daemon: off when FARADAY_PLANS=0, every route
 // behind the token, create returns a proposed plan and runs nothing, edit and remove change a
 // proposed plan, approve starts the run, reject cancels. The model and the step runners are fakes.
 import test from "node:test";
@@ -91,9 +91,9 @@ async function waitForState(call: Awaited<ReturnType<typeof startDaemon>>["call"
   assert.fail(`plan ${id} never reached ${states.join(" or ")}`);
 }
 
-test("plans are off by default, and every plan route needs the token either way", async (t) => {
+test("FARADAY_PLANS=0 turns plans off, and every plan route needs the token either way", async (t) => {
   const { call } = await startDaemon(t);
-  delete process.env.FARADAY_PLANS;
+  process.env.FARADAY_PLANS = "0";
   for (const [method, path] of ROUTES) {
     const body = method === "GET" ? undefined : {};
     const off = await call(method, path, body);

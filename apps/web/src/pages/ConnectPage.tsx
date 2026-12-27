@@ -1,14 +1,16 @@
+import { PhoneCard } from "../phone/PhoneCard.tsx";
 import { useState } from "react";
-import type { BootstrapState, DeviceRecord } from "@faraday/protocol";
+import type { BootstrapState } from "@faraday/protocol";
 import { apiPost } from "../api.ts";
 import { useConnections } from "../connections.ts";
 import { isOffered, isHandOffHelper } from "../offered.ts";
 import type { NotifyFn } from "../types.ts";
-import { Badge, Button, Card, Icon, Modal, SectionHeader, Toggle, fmtDateTime, statusTone, EmptyState } from "../ui.tsx";
+import { Badge, Button, Card, Icon, SectionHeader, Toggle, statusTone } from "../ui.tsx";
 import { WrappedAppsPanel } from "../HarnessPanels.tsx";
 import { ConnectToolsPanel } from "./ConnectTools.tsx";
 import { ToolServersPanel } from "./ToolServers.tsx";
 import { BrowserCard } from "./BrowserCard.tsx";
+import { MailCard } from "./MailCard.tsx";
 import { PictureSettingsCard } from "../pictures/PictureSettingsCard.tsx";
 import { AccordionList, AccordionRow } from "../Accordion.tsx";
 import { ConnectedList, MarketplaceGrid } from "./ConnectMarketplace.tsx";
@@ -16,8 +18,6 @@ import { AddProvider } from "../AddProvider.tsx";
 import { HandoffSetup } from "../HandoffSetup.tsx";
 import { LedgerAllowances } from "./LedgerAllowances.tsx";
 import { DesktopPanel } from "../DesktopPanel.tsx";
-
-const DEVICE_KINDS: DeviceRecord["kind"][] = ["phone", "browser", "node", "ide"];
 
 type ConnectTab = "connected" | "marketplace";
 
@@ -32,9 +32,6 @@ export function ConnectPage({
 }) {
   const { connections, error, reload } = useConnections();
   const [tab, setTab] = useState<ConnectTab>("connected");
-  const [deviceName, setDeviceName] = useState("");
-  const [deviceKind, setDeviceKind] = useState<DeviceRecord["kind"]>("phone");
-  const [pairing, setPairing] = useState<{ device: DeviceRecord; token: string; note: string } | null>(null);
   const [addOpen, setAddOpen] = useState(false);
 
   const togglePack = async (id: string, enabled: boolean) => {
@@ -51,27 +48,6 @@ export function ConnectPage({
     try {
       await apiPost(`/connectors/${id}/toggle`, { enabled });
       await refresh();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-
-  const pairDevice = async () => {
-    try {
-      const result = await apiPost<{ device: DeviceRecord; token: string; note: string }>("/devices/pair", { name: deviceName.trim() || "Paired device", kind: deviceKind });
-      setPairing(result);
-      setDeviceName("");
-      await refresh();
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-
-  const revokeDevice = async (id: string) => {
-    try {
-      await apiPost(`/devices/${id}/revoke`);
-      await refresh();
-      notify("Device pairing revoked.", "ok");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
     }
@@ -144,10 +120,18 @@ export function ConnectPage({
         </>
       )}
 
+      <h2 className="fa-connect-group">Mail and calendar</h2>
+      <p className="fa-small-note">Off until you connect them.</p>
+      <MailCard notify={notify} onChanged={() => void refresh()} />
+
       <h2 className="fa-connect-group">Websites and pictures</h2>
       <p className="fa-small-note">Both are off until you turn them on.</p>
       <BrowserCard notify={notify} />
       <PictureSettingsCard notify={notify} />
+
+      <Card title="Your phone" subtitle="Chat, watch and approve from your phone, over your own Tailscale network.">
+        <PhoneCard notify={notify} />
+      </Card>
 
       <details className="fa-connect-advanced">
         <summary>Advanced</summary>
@@ -230,49 +214,7 @@ export function ConnectPage({
           </Card>
 
           <div className="fa-side-stack">
-            <AccordionList label="Devices and privacy">
-              <AccordionRow
-                title="Paired devices"
-                subtitle="Pairing records for phones, browsers, nodes and IDEs."
-                icon={<Icon name="connect" size={15} />}
-                status={{ label: `${state.devices.filter((d) => !d.revoked).length} paired`, tone: "neutral" }}
-              >
-                {state.devices.length === 0 ? (
-                  <EmptyState icon="connect" title="No devices paired" text="Pair a phone, browser, laptop, or IDE to create a token you can revoke. Reaching Faraday from another device is set up separately, for example with Tailscale Serve. Faraday has not checked it." />
-                ) : (
-                  <div className="fa-stack-sm">
-                    {state.devices.map((device) => (
-                      <div className={`fa-device-row ${device.revoked ? "is-revoked" : ""}`} key={device.id}>
-                        <span className="fa-device-icon"><Icon name="connect" size={16} /></span>
-                        <div className="fa-row-main">
-                          <strong>{device.name}</strong>
-                          <span className="fa-muted fa-small">
-                            {device.kind} · code {device.tokenPreview} · paired {fmtDateTime(device.pairedAt)} {device.revoked ? "· revoked" : ""}
-                          </span>
-                        </div>
-                        {!device.revoked && (
-                          <Button variant="ghost" size="sm" onClick={() => void revokeDevice(device.id)}>
-                            Revoke
-                          </Button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div className="fa-add-form fa-add-form-inline">
-                  <input placeholder="Device name" value={deviceName} onChange={(e) => setDeviceName(e.target.value)} aria-label="Device name" />
-                  <select value={deviceKind} onChange={(e) => setDeviceKind(e.target.value as DeviceRecord["kind"])} aria-label="Device kind">
-                    {DEVICE_KINDS.map((kind) => (
-                      <option key={kind} value={kind}>{kind}</option>
-                    ))}
-                  </select>
-                  <Button variant="subtle" size="sm" onClick={() => void pairDevice()} title="Creates a device token you can revoke. Only its SHA-256 hash is stored.">
-                    Pair device
-                  </Button>
-                </div>
-                <p className="fa-small-note">Tokens are stored as a SHA-256 hash. They work from anywhere that can reach Faraday, so set up Tailscale Serve, never Funnel. Faraday does not enforce this. A paired device can do nearly everything this computer can, including approving actions. Revoke stops its key at once, but does not undo what it already did.</p>
-              </AccordionRow>
-
+            <AccordionList label="Privacy">
               <AccordionRow
                 title="Privacy checks"
                 subtitle="Faraday checks text for secrets and private notes before it is sent to an online model or helper."
@@ -291,23 +233,6 @@ export function ConnectPage({
         </div>
       </details>
 
-      {pairing && (
-        <Modal title="Device paired — save this code" onClose={() => setPairing(null)}>
-          <p>{pairing.note}</p>
-          <p className="fa-small-note">Only the SHA-256 hash is stored on this computer. Revoke on this device stops the key at once, but does not undo what it already did.</p>
-          <div className="fa-secret-box">
-            <span className="fa-eyebrow">Pairing code — shown once</span>
-            <code>{pairing.token}</code>
-          </div>
-          <dl className="fa-kv-list">
-            <div><dt className="fa-kv-label">Device</dt><dd>{pairing.device.name} ({pairing.device.kind})</dd></div>
-            <div><dt className="fa-kv-label">Preview</dt><dd>{pairing.device.tokenPreview}</dd></div>
-          </dl>
-          <Button variant="primary" size="sm" onClick={() => setPairing(null)}>
-            Close
-          </Button>
-        </Modal>
-      )}
     </div>
   );
 }

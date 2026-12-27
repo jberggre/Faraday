@@ -30,7 +30,7 @@ function setup(reply = TWO_STEPS, ready = ["agy", "copilot"]) {
   const runners: StepRunners = {
     helper: async (id, mode, ctx) => {
       calls.helper.push(`${ctx.step.id}@${id}:${mode}`);
-      return `${ctx.step.id} done`;
+      return `${ctx.step.id} done\nVERDICT: DONE`;
     },
     local: async (ctx) => {
       calls.local.push(ctx.step.id);
@@ -293,4 +293,34 @@ test("lastRun with a LocalOffer survives creating a fresh PlanService on the sam
   assert.ok(viewed !== null);
   assert.deepEqual(viewed.lastRun, result);
   db.close();
+});
+
+test("a plan stopped by a blocked step says which step, why, and that the tests were not run", async () => {
+  const { service, runners } = setup();
+  runners.helper = async () => {
+    throw new Error("Privacy checks blocked this delegation");
+  };
+  runners.local = runners.helper as never;
+  const plan = await service.create(input(), NOW);
+  const result = await service.approve(plan.id, NOW).dispatch;
+  assert.equal(result.status, "stopped");
+  assert.match(result.reason!, /^Summarize this ended with .*Privacy checks blocked.*; the tests were not run$/);
+});
+
+test("only a build that another helper reviewed counts toward a provider's record", async () => {
+  const { db, service } = setup(JSON.stringify({ steps: [{ id: "s1", title: "Summarize this", kind: "research", dependsOn: [] }] }));
+  const plan = await service.create(input(), NOW);
+  await service.approve(plan.id, NOW).dispatch;
+  assert.deepEqual(db.prepare("SELECT * FROM fit_outcome WHERE step_kind = 'research'").all(), []);
+});
+
+test("a step refused before anything was sent uses up nothing", async () => {
+  const { db, service, runners } = setup();
+  runners.helper = async () => {
+    throw Object.assign(new Error("Privacy checks blocked this delegation"), { notSent: true });
+  };
+  const plan = await service.create(input(), NOW);
+  await service.approve(plan.id, NOW).dispatch;
+  const used = db.prepare("SELECT COALESCE(SUM(requests), 0) AS n FROM usage_event").get() as { n: number };
+  assert.equal(used.n, 0);
 });

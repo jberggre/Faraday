@@ -25,7 +25,6 @@ export function paletteCommands(nav: PaletteNavItem[]): PaletteCommand[] {
   return [
     ...pages,
     { id: "go-control", label: "Go to Settings", hint: "Access, activity record, settings", icon: "control" },
-    { id: "live", label: "Open Nebula Live", hint: "Presence layer", icon: "live" },
     { id: "refresh", label: "Refresh local state", hint: "Reload bootstrap", icon: "refresh" },
     { id: "sandbox", label: "Test sandbox now", hint: "Runs a real test of the sandbox on this machine", icon: "shield" },
   ];

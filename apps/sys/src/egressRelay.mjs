@@ -71,6 +71,7 @@ function offer(path) {
     for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n")) {
       const [word, id, port] = text.slice(0, end).split(" ");
       text = text.slice(end + 1);
+      if (word === "kept") process.stderr.write(`Faraday: port ${id} is one Faraday or a model engine uses, so this server is not offered on this computer. Use another port.\n`);
       if (word !== "dial") continue;
       const local = connect(Number(port), "127.0.0.1");
       const back = () => {

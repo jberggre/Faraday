@@ -247,7 +247,7 @@ test("a tick scans, keeps three a day, drafts at most two unasked, and does not 
 test("Faraday only suggests until the owner turns on drafts for a kind of work, and turning it off again holds", async () => {
   const calls: string[] = [];
   await withApp({ chat: thinker(2, calls) }, async (service, store, call) => {
-    assert.deepEqual((await call("GET", "")).body.autoDrafts.map((d: { id: string; on: boolean }) => [d.id, d.on]), [["files", false], ["code", false], ["design", false]]);
+    assert.deepEqual((await call("GET", "")).body.autoDrafts.map((d: { id: string; on: boolean }) => [d.id, d.on]), [["files", false], ["code", false], ["design", false], ["message", false]]);
     await suggestionTick(service);
     await suggestionTick(service);
     assert.deepEqual(calls, ["think", "score"]);

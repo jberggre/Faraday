@@ -202,7 +202,9 @@ async function scriptedEnv(t: { after: (fn: () => unknown) => void }, replies: S
   await env.service.connections.setLocalModel({ localModel: "fake:latest", ollamaUrl: fake.url, localContextWindow, localTimeoutMs: 30_000 });
   const workspace = env.service.sessions.addWorkspace({ path: fixture.dir });
   const session = env.service.sessions.createSession(workspace.id);
-  return { fake, env, session, workspace };
+  /** Leaves something to check but no tests Faraday would run by itself, so the model is the one asked. */
+  const noOwnTests = () => writeFileSync(join(fixture.dir, "package.json"), JSON.stringify({ type: "module", scripts: { build: "true" } }));
+  return { fake, env, session, workspace, noOwnTests };
 }
 
 test("a reply cut off at the length limit runs no tools and the model is asked to continue", async (t) => {
@@ -573,18 +575,20 @@ test("a search with no matches says so, suggests a shorter word, and lists the t
   assert.match(empty, /README\.md/);
 });
 
+const UNTESTED_NOTE = "Faraday's note: not tested. No test or command ran the code after its last change.";
 const VERIFY_NUDGE = "You changed files but did not run a check afterwards. If the project has tests or a build, run them now, or say in one sentence why you can't. If there is nothing to run, don't write about tests or about what you can't run. Finish with a short report for the person: what you made or changed, the file name, how to open or use it, and in one short sentence that it wasn't tested.";
 
 test("build mode nudges once when the model ends after editing without running a check", async (t) => {
-  const { fake, env, session } = await scriptedEnv(t, [
+  const { fake, env, session, noOwnTests } = await scriptedEnv(t, [
     toolReply([{ name: "fs_write", arguments: { path: "notes.mjs", content: "hello" } }]),
     textReply("I wrote the note."),
     textReply("There are no tests or build scripts to run."),
   ]);
+  noOwnTests();
   const handle = env.service.runControl.startTurn(session.id, { text: "Write a note", mode: "build", access: "auto", route: "private" });
   const result = await env.service.runControl.waitForRun(handle.runId);
   assert.equal(result.status, "done", result.error);
-  assert.equal(result.text, "I wrote the note.", "nothing ran after the nudge, so the first reply stands");
+  assert.equal(result.text, "I wrote the note.\n\n" + UNTESTED_NOTE, "nothing ran after the nudge, so the first reply stands");
   assert.equal(fake.requests.length, 3);
   assert.ok(fake.requests[2].messages.some((m) => m.role === "user" && m.content === VERIFY_NUDGE));
   const counted = env.service.store.listMetrics(5000).find((m) => m.kind === "model_call" && m.meta?.runId === handle.runId && m.meta?.verifyNudges !== undefined);
@@ -608,30 +612,32 @@ test("a check run after the last edit means the final answer is accepted without
 });
 
 test("an fs_edit_lines edit that its own check passed owes no re-check, so the final answer is accepted", async (t) => {
-  const { fake, env, session, workspace } = await scriptedEnv(t, [
+  const { fake, env, session, workspace, noOwnTests } = await scriptedEnv(t, [
     toolReply([{ name: "fs_edit_lines", arguments: { path: "calc.mjs", startLine: 1, endLine: 1, replacement: "export const total = 2;" } }]),
     textReply("Changed the total."),
   ]);
   writeFileSync(join(workspace.path, "calc.mjs"), "export const total = 1;\n");
+  noOwnTests();
   const handle = env.service.runControl.startTurn(session.id, { text: "Change the total", mode: "build", access: "auto", route: "private" });
   const result = await env.service.runControl.waitForRun(handle.runId);
   assert.equal(result.status, "done", result.error);
-  assert.equal(result.text, "Changed the total.");
+  assert.equal(result.text, "Changed the total.\n\n" + UNTESTED_NOTE);
   assert.equal(fake.requests.length, 2);
   assert.ok(!fake.requests[1].messages.some((m) => m.role === "user" && m.content === VERIFY_NUDGE));
 });
 
 test("an fs_edit_lines edit with no checker still gets the re-check nudge", async (t) => {
-  const { fake, env, session, workspace } = await scriptedEnv(t, [
+  const { fake, env, session, workspace, noOwnTests } = await scriptedEnv(t, [
     toolReply([{ name: "fs_edit_lines", arguments: { path: "notes.css", startLine: 1, endLine: 1, replacement: "hello" } }]),
     textReply("Changed the note."),
     textReply("Final answer."),
   ]);
   writeFileSync(join(workspace.path, "notes.css"), "alpha\n");
+  noOwnTests();
   const handle = env.service.runControl.startTurn(session.id, { text: "Change the note", mode: "build", access: "auto", route: "private" });
   const result = await env.service.runControl.waitForRun(handle.runId);
   assert.equal(result.status, "done", result.error);
-  assert.equal(result.text, "Changed the note.");
+  assert.equal(result.text, "Changed the note.\n\n" + UNTESTED_NOTE);
   assert.ok(fake.requests[2].messages.some((m) => m.role === "user" && m.content === VERIFY_NUDGE));
 });
 
@@ -722,7 +728,7 @@ test("in a session with an earlier turn, trimming keeps this run's prompt", asyn
   const result = await env.service.runControl.waitForRun(handle.runId);
   assert.equal(result.status, "done", result.error);
   const last = fake.requests[fake.requests.length - 1].messages;
-  assert.ok(last.some((m) => m.role === "user" && m.content === "Read the big files."), "this run's prompt is still sent");
+  assert.ok(last.some((m) => m.role === "user" && m.content?.endsWith("\n\nRead the big files.")), "this run's prompt is still sent");
 });
 
 // Six searches in one reply: a subagent gets at most six steps, so the guard can only be reached in one step's batch.
@@ -827,13 +833,14 @@ test("in a code project the check is still asked for, and its result reaches the
     ["node -e \"process.exit(1)\"", "I ran it.", /^I ran it\.\n\nThe check did not pass:\n[\s\S]*exit 1/],
     ["node -e \"process.exit(1)\"", "", /^I changed the total\.\n\nThe check did not pass:/],
   ] as const) {
-    const { fake, env, session } = await scriptedEnv(t, [
+    const { fake, env, session, noOwnTests } = await scriptedEnv(t, [
       toolReply([{ name: "fs_write", arguments: { path: "extra.mjs", content: "export const two = 2;" } }]),
       textReply("I changed the total."),
       toolReply([{ name: "run_check", arguments: { command } }]),
       later ? textReply(later) : [{ done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 0 }],
       later ? textReply(later) : [{ done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 0 }],
     ]);
+    noOwnTests();
     const handle = env.service.runControl.startTurn(session.id, { text: "Change it", mode: "build", access: "auto", route: "private" });
     const result = await env.service.runControl.waitForRun(handle.runId);
     assert.ok(fake.requests[2]!.messages.some((m) => m.role === "user" && m.content === VERIFY_NUDGE));

@@ -7,6 +7,8 @@ import {
 
 export type WindowState = {
   name: string;
+  /** What limit and used count. Requests when not said. */
+  unit?: "requests" | "tokens_in" | "tokens_out" | "messages" | "usd";
   limit: number;
   used: number;
   anchor: WindowAnchor;

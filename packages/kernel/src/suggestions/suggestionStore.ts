@@ -41,6 +41,9 @@ export class SuggestionStore {
       CREATE TABLE IF NOT EXISTS files_read (path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL, open TEXT NOT NULL, read_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    // Added later. A database from before has no such columns.
+    const have = new Set((this.db.prepare("PRAGMA table_info(files_read)").all() as unknown as Array<{ name: string }>).map((column) => column.name));
+    for (const column of ["kind", "due"]) if (!have.has(column)) this.db.exec(`ALTER TABLE files_read ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
   }
 
   list(): Suggestion[] {
@@ -85,8 +88,8 @@ export class SuggestionStore {
 
   /** What was noticed in the owner's files: one sentence each, never their text. */
   readonly files: FileMemory = {
-    list: () => (this.db.prepare("SELECT path, mtime, size, open, read_at AS readAt FROM files_read").all() as unknown as ReadFile[]).map((row) => ({ ...row })),
-    save: (f) => void this.db.prepare("INSERT OR REPLACE INTO files_read (path, mtime, size, open, read_at) VALUES (?, ?, ?, ?, ?)").run(f.path, f.mtime, f.size, f.open, f.readAt),
+    list: () => (this.db.prepare("SELECT path, mtime, size, open, read_at AS readAt, kind, due FROM files_read").all() as unknown as ReadFile[]).map((row) => ({ ...row })),
+    save: (f) => void this.db.prepare("INSERT OR REPLACE INTO files_read (path, mtime, size, open, read_at, kind, due) VALUES (?, ?, ?, ?, ?, ?, ?)").run(f.path, f.mtime, f.size, f.open, f.readAt, f.kind ?? "", f.due ?? ""),
     forget: (paths) => { for (const path of paths) this.db.prepare("DELETE FROM files_read WHERE path = ?").run(path); },
   };
 

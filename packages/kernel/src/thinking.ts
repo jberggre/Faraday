@@ -46,6 +46,13 @@ export function lostToThinking(response: ModelResponse): boolean {
 
 export const ranOutOfTime = (error: unknown): boolean => /aborted due to timeout/i.test(error instanceof Error ? error.message : String(error));
 
+/** A slow reply is not a broken model, so it does not send the owner to check the engine. */
+export function noAnswerInTime(adapter: ModelAdapter, limitMs: number): string {
+  const limit = limitMs < 120_000 ? `${Math.round(limitMs / 1000)} seconds` : `${Math.round(limitMs / 60_000)} minutes`;
+  const raise = adapter.kind === "local" ? " You can give it longer on the Connect page, under Timeout (ms). For a reply longer than the Turn timeout under Settings, raise that too." : "";
+  return `The model ${adapter.model} timed out: it did not answer within ${limit}.${raise} Nothing else was switched in. Press Try again.`;
+}
+
 /** What a thinking step that ran out of time counts as. */
 export function lostStep(adapter: ModelAdapter): ModelResponse {
   return { text: "", toolCalls: [], model: adapter.model, kind: adapter.kind, tokensIn: 0, tokensOut: 0, costUsd: 0, truncated: true, thought: true };

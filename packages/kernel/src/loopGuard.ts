@@ -5,6 +5,7 @@ import { createProgress } from "./backAndForth.ts";
 import type { Progress } from "./backAndForth.ts";
 import { createMissingPath } from "./missingPath.ts";
 import type { MissingPath } from "./missingPath.ts";
+import type { CodeState } from "./doneNote.ts";
 
 export { capToolResult } from "./context.ts";
 
@@ -13,10 +14,15 @@ export interface RunGuard {
   recentLooks: string[];
   explorationNudges: number;
   verifyNudges: number;
+  /** Runs of the project's tests that Faraday started itself. */
+  autoChecks?: number;
   contextTrims: number;
   /** The latest run_check or run_command output, first 300 characters, kept for the context note. */
   lastCheck?: string;
   unverifiedEdit: boolean;
+  /** Whether the run changed code that has a test or build, and what the last check since said (doneNote.ts). */
+  changedCode?: boolean;
+  codeState?: CodeState;
   /** Whether the run gets somewhere, or keeps coming back to the same failures. */
   progress: Progress;
   /** fs_write calls that came without a file name (missingPath.ts). */

@@ -15,6 +15,12 @@ export type StepOutcome = {
   artifact?: string;
   /** Plain words on why the step ended as it did; part of the reason a stopped plan gives. */
   detail?: string;
+  /** Set on a finished step that nothing confirmed. Shown with the result. */
+  note?: string;
+  /** Set on a review that gave no verdict. The step is not counted as done. */
+  unchecked?: boolean;
+  /** Set by a review that found an earlier step unfinished, so a retry runs that step again. */
+  redo?: string;
   /** Real usage for the step. Without it the step's reserved estimate is recorded as its usage. */
   actual?: Units;
 };
@@ -35,6 +41,10 @@ export type DispatchResult = {
   status: "ran" | "needs-reapproval" | "stopped";
   reason?: string;
   offer?: LocalOffer;
+  /** The provider that hit a limit or declined. A retry leaves it out. */
+  blocked?: string;
+  /** Checks that gave no verdict. They can be run again. */
+  unchecked?: string[];
 };
 
 const LOCAL = "local";
@@ -133,6 +143,7 @@ function stop(
   for (const s of unfinished) deps.ledger.release(plan.id, s.id);
   deps.store.setState(plan.id, "failed");
   const result: DispatchResult = { status: "stopped", reason };
+  if (failure !== undefined && (failure.outcome.kind === "limit" || failure.outcome.kind === "refusal")) result.blocked = failure.step.provider;
   const offer = failure === undefined ? undefined : offerFor(failure, now);
   if (offer !== undefined) result.offer = offer;
   return result;
@@ -155,7 +166,12 @@ export async function dispatchPlan(planId: string, deps: DispatchDeps, now: stri
 
   let changedReason: string | undefined;
   const fallbackSteps: RoutedStep[] = [];
+  const finished = new Set(Object.keys(plan.done ?? {}));
   for (const s of plan.steps) {
+    if (finished.has(s.id)) {
+      fallbackSteps.push(s);
+      continue;
+    }
     const choice = deps.recheck(s) ?? LOCAL;
     if (choice !== s.provider) {
       if (changedReason === undefined) {
@@ -178,8 +194,11 @@ export async function dispatchPlan(planId: string, deps: DispatchDeps, now: stri
   }
 
   deps.store.setState(planId, "running");
-  const done = new Set<string>();
-  let waiting = [...plan.steps];
+  const done = new Set<string>(finished);
+  const notes: string[] = [];
+  const unchecked: string[] = [];
+  const redo: string[] = [];
+  let waiting = plan.steps.filter((s) => !done.has(s.id));
   while (waiting.length > 0) {
     if (deps.signal?.aborted) {
       return cancel(plan, waiting, deps);
@@ -195,6 +214,7 @@ export async function dispatchPlan(planId: string, deps: DispatchDeps, now: stri
       ready.map(async (s) => {
         const outcome = await runOne(s, deps);
         settled.set(s.id, outcome);
+        if (outcome.ok && !outcome.unchecked && !deps.signal?.aborted) deps.store.markDone(planId, s.id, outcome.artifact ?? "");
         return { step: s, outcome };
       }),
     );
@@ -214,15 +234,23 @@ export async function dispatchPlan(planId: string, deps: DispatchDeps, now: stri
       finish(plan.id, step, outcome, now, deps.ledger);
       if (outcome.ok) {
         done.add(step.id);
-      } else if (failure === undefined) {
-        failure = { step, outcome };
+        if (outcome.note) notes.push(outcome.note);
+        if (outcome.unchecked) unchecked.push(step.id);
+      } else {
+        if (outcome.redo) redo.push(outcome.redo);
+        failure ??= { step, outcome };
       }
     }
+    for (const id of redo) deps.store.unmarkDone(planId, id);
     if (failure !== undefined) {
-      return stop(plan, waiting, failure, now, deps, `${failure.step.title} ended with ${failure.outcome.kind}${failure.outcome.detail ? `: ${failure.outcome.detail}` : ""}`);
+      const others = results.filter((r) => !r.outcome.ok && r.step.id !== failure.step.id).map((r) => `${r.step.title} also failed${r.outcome.detail ? `: ${r.outcome.detail}` : ""}`);
+      const reason = [`${failure.step.title} ended with ${failure.outcome.kind}${failure.outcome.detail ? `: ${failure.outcome.detail}` : ""}`, ...others].join(". ");
+      return stop(plan, waiting, failure, now, deps, reason);
     }
   }
 
   deps.store.setState(planId, "done");
-  return { status: "ran" };
+  const builds = plan.steps.filter((s) => s.kind === "build" && !plan.steps.some((r) => r.kind === "review" && r.dependsOn.includes(s.id)));
+  for (const s of builds) notes.push(`no second helper checked "${s.title}"`);
+  return { status: "ran", ...(notes.length > 0 ? { reason: notes.join("; ") } : {}), ...(unchecked.length > 0 ? { unchecked } : {}) };
 }

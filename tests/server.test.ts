@@ -118,11 +118,11 @@ test("daemon API: auth, static token injection, Full gate and an approved M1 tur
   });
   const session = (await sessionRes.json()) as { id: string };
 
-  // A message with no phrase is refused while Full access is the saved preference.
+  // Turning Full on does not save it for other callers, and a Full message with no phrase is refused.
   const fullMessage = await fetch(`${base}/api/sessions/${session.id}/messages`, {
     method: "POST",
     headers: auth,
-    body: JSON.stringify({ text: "Fix the failing test", mode: "build", route: "private" }),
+    body: JSON.stringify({ text: "Fix the failing test", mode: "build", access: "full", route: "private" }),
   });
   assert.equal(fullMessage.status, 400);
   // Back to Ask, then start the real turn with no approval handler: the API owner decides each step.
@@ -132,6 +132,14 @@ test("daemon API: auth, static token injection, Full gate and an approved M1 tur
     body: JSON.stringify({ patch: { access: "ask" } }),
   });
   assert.equal(backToAsk.status, 200);
+
+  // Values that are not known are refused, not quietly replaced.
+  for (const bad of [{ access: "root" }, { route: "cloud" }]) {
+    const res = await fetch(`${base}/api/sessions/${session.id}/messages`, { method: "POST", headers: auth, body: JSON.stringify({ text: "Hi", ...bad }) });
+    assert.equal(res.status, 400);
+  }
+  const renamed = await fetch(`${base}/api/sessions/${session.id}`, { method: "PATCH", headers: auth, body: JSON.stringify({ title: { a: 1 } }) });
+  assert.equal(renamed.status, 400);
 
   const startRes = await fetch(`${base}/api/sessions/${session.id}/messages`, {
     method: "POST",

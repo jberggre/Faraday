@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { redactSignIn } from "../packages/kernel/src/connect/redact.ts";
 import { HelperLinker, type LinkHost, type LinkCheck } from "../packages/kernel/src/connect/link.ts";
 import { terminalArgv, signInCommand, closeSignInWindow, signInWindowState } from "../packages/kernel/src/connect/terminal.ts";
-import { proveHelper, runHelperTask } from "../packages/kernel/src/orchestrator.ts";
+import { proveHelper, runHelperTask, safeHelperEnv } from "../packages/kernel/src/orchestrator.ts";
 import { getHelperAdapter } from "../packages/kernel/src/helperRegistry.ts";
 import { FaradayService } from "../packages/kernel/src/service.ts";
 import { createFaradayServer } from "../apps/daemon/src/server.ts";
@@ -264,7 +264,7 @@ test("the sign-in window runs the vendor's own command with this copy's home fol
   const argv = terminalArgv((name) => (name === "gnome-terminal" ? "/usr/bin/gnome-terminal" : null), { DISPLAY: ":0" }, "linux", signInCommand("agy", "/h/.local/bin/agy", { HOME: "/h", PATH: "/usr/bin" }, "/tmp/w"));
   assert.ok(argv);
   assert.deepEqual(argv!.slice(0, 2), ["/usr/bin/gnome-terminal", "--"]);
-  assert.ok(argv!.includes("HOME=/h") && argv!.includes("DBUS_SESSION_BUS_ADDRESS=disabled:"), argv!.join(" "));
+  assert.ok(argv!.includes("HOME=/h") && argv!.includes("DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/faraday-no-keyring"), argv!.join(" "));
   assert.equal(argv!.at(-1), "/h/.local/bin/agy");
   const claude = signInCommand("claude", "/h/.local/bin/claude", { HOME: "/h", PATH: "/usr/bin" }, "/tmp/w");
   assert.deepEqual(claude.slice(-3), ["/h/.local/bin/claude", "auth", "login"]);
@@ -439,6 +439,7 @@ test("a deny rule for a tool this Claude Code does not have is not a failure; a 
   assert.equal(denied.ok, false);
   const run = await runHelperTask(getHelperAdapter("claude")!, { prompt: "review", mode: "review", workspacePath: dir, dataDir: dir });
   assert.equal(run.ok, true, run.detail);
+  assert.doesNotMatch(run.output, /matches no known tool/);
 });
 
 test("the sign-in window says whether it is open, finished or closed", { skip: process.platform !== "linux" }, async (t) => {
@@ -459,4 +460,32 @@ test("the sign-in window says whether it is open, finished or closed", { skip: p
   child.stdin!.end("\n");
   await gone;
   assert.equal(signInWindowState(folder), "closed");
+});
+
+test("Antigravity is signed in, checked and run with the keyring off, so all three read the same saved sign-in", () => {
+  const before = process.env.DBUS_SESSION_BUS_ADDRESS;
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1000/bus";
+  try {
+    const window = signInCommand("agy", "/h/.local/bin/agy", { HOME: "/h", PATH: "/usr/bin" }, "/tmp/w");
+    const run = safeHelperEnv(getHelperAdapter("agy")!);
+    assert.ok(window.includes(`DBUS_SESSION_BUS_ADDRESS=${run.DBUS_SESSION_BUS_ADDRESS}`), String(run.DBUS_SESSION_BUS_ADDRESS));
+    assert.equal(run.DBUS_SESSION_BUS_ADDRESS, "unix:path=/nonexistent/faraday-no-keyring", "never the owner's own bus, and not \"disabled:\", which the sandbox run reads as no bus");
+    assert.equal(safeHelperEnv(getHelperAdapter("claude")!).DBUS_SESSION_BUS_ADDRESS, undefined);
+  } finally {
+    if (before === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    else process.env.DBUS_SESSION_BUS_ADDRESS = before;
+  }
+});
+
+test("a sign-in that was saved but does not pass the check is not reported as never finished", async () => {
+  const { w, linker } = world({ signedIn: null, checks: [NEEDS] });
+  linker.start("agy", {});
+  await turns();
+  w.saved = 100;
+  await turns(40);
+  w.window = "closed";
+  await linker.settled("agy");
+  assert.equal(linker.status("agy").result, "needs_sign_in");
+  assert.match(linker.status("agy").message, /sign-in was saved/i);
+  assert.doesNotMatch(linker.status("agy").message, /before sign-in finished/);
 });

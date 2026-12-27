@@ -43,7 +43,7 @@ test("no page carries the key", async (t) => {
     assert.equal(res.status, 200, path);
     const html = await res.text();
     assert.doesNotMatch(html, /the-key|__FARADAY_TOKEN__/, path);
-    assert.match(html, /__FARADAY_PORT__/, path);
+    assert.doesNotMatch(html, /<script/, path);
   }
 });
 

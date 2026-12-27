@@ -316,7 +316,7 @@ a {
 .fa-button-sm { height: 32px; padding: 0 12px; font-size: 12.5px; }
 .fa-button-md { height: 36px; padding: 0 16px; font-size: 13.5px; }
 .fa-button-lg { height: 44px; padding: 0 20px; font-size: 14.5px; }
-.fa-button-primary { background: var(--ember); color: #fff; border-color: color-mix(in srgb, var(--ember) 80%, #000); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14); }
+.fa-button-primary { background: var(--ember); color: #1c0d02; border-color: color-mix(in srgb, var(--ember) 80%, #000); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14); }
 .fa-button-primary:hover:not(:disabled) { background: var(--ember-strong); }
 [data-theme="slate"] .fa-button-primary { color: #05201d; }
 .fa-button-gold { background: var(--gold); color: #221a02; border-color: color-mix(in srgb, var(--gold) 75%, #000); }
@@ -345,7 +345,7 @@ a {
 .fa-card {
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  /* The translucent tint sits on an opaque base so the companion never shows through a card. */
+  /* The translucent tint sits on an opaque base so the page background never shows through a card. */
   background: linear-gradient(var(--surface), var(--surface)), var(--surface-solid);
   backdrop-filter: blur(14px);
   box-shadow: var(--shadow-soft);
@@ -489,6 +489,11 @@ a {
   overflow-x: auto;
   color: #dbe7ff;
 }
+.fa-code-wrap { position: relative; }
+.fa-code-wrap .fa-code { padding-right: 64px; }
+.fa-copy { padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface-solid); color: var(--muted); font: inherit; font-size: 11px; cursor: pointer; }
+.fa-copy:hover, .fa-copy:focus-visible { color: var(--text-soft); }
+.fa-copy-code { position: absolute; top: 7px; right: 7px; }
 .fa-code-lang {
   display: block;
   font-size: 11px;
@@ -545,7 +550,7 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
 }
 .fa-skip:focus { top: 10px; }
 
-/* A stacking context for the whole app, so the companion (z-index -1 below) layers under page content only. */
+/* A stacking context for the whole app, so layers inside it stay ordered. */
 .fa-app {
   display: flex;
   min-height: 100vh;
@@ -561,7 +566,7 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
   display: flex;
   flex-direction: column;
   padding: 18px 12px 14px;
-  /* Opaque bases: the companion walks behind the sidebar and must not show through it. */
+  /* Opaque bases: nothing behind the sidebar shows through it. */
   background: color-mix(in srgb, var(--bg-deep) 72%, var(--bg));
   border-right: 1px solid var(--border);
   backdrop-filter: blur(18px);
@@ -646,41 +651,6 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
 [data-theme="slate"] .fa-nav-count { color: #05201d; }
 
 .fa-sidebar-foot { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid var(--border); }
-.fa-live-button {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding: 10px 11px;
-  border-radius: 13px;
-  border: 1px solid var(--border);
-  background: linear-gradient(135deg, var(--surface-2), var(--surface));
-  color: var(--text);
-  text-align: left;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-}
-.fa-live-button:hover { border-color: color-mix(in srgb, var(--ember) 45%, var(--border)); box-shadow: var(--glow); }
-.fa-live-button > span:nth-child(2) { flex: 1; }
-.fa-live-button strong { display: block; font-size: 12.5px; font-weight: 600; }
-.fa-live-button small { display: block; font-size: 11px; color: var(--muted); }
-.fa-live-button .fa-icon { color: var(--muted); }
-.fa-live-orbit-mini {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: conic-gradient(from 210deg, var(--ember), var(--gold), #7b4bd8, var(--ember));
-  box-shadow: 0 0 16px color-mix(in srgb, var(--ember) 50%, transparent);
-  animation: fa-spin 9s linear infinite;
-  position: relative;
-  flex: none;
-}
-.fa-live-orbit-mini::after {
-  content: "";
-  position: absolute;
-  inset: 5px;
-  border-radius: 50%;
-  background: var(--bg-deep);
-}
 .fa-sidebar-meta { display: flex; flex-wrap: wrap; gap: 5px; padding: 0 2px; }
 .fa-sidebar-version { font-size: 11px; color: var(--muted); padding: 0 2px; }
 
@@ -728,8 +698,6 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
   background: var(--surface-2);
   color: var(--muted);
 }
-.fa-topbar-orb { background: none; border: none; padding: 2px; display: inline-flex; border-radius: 50%; }
-.fa-topbar-orb:hover { box-shadow: var(--glow); }
 /* The top bar stays on one line. The page title gives up width (ellipsis) before the controls do. */
 .fa-topbar-left,
 .fa-topbar-right { min-width: 0; }
@@ -743,19 +711,6 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
   .fa-palette-button { padding: 6px 8px; }
   .fa-palette-button kbd { display: none; }
 }
-/* The eye sits at the left of the top banner, first thing you read on a page. */
-.fa-banner-eye {
-  display: inline-flex;
-  align-items: center;
-  background: none;
-  border: none;
-  padding: 0 6px 0 0;
-  margin-right: 4px;
-  cursor: pointer;
-  border-radius: 8px;
-}
-.fa-banner-eye:hover { opacity: 0.8; }
-.fa-banner-eye .fa-nebula { overflow: visible; }
 .fa-settings-button.is-active, .fa-panel-toggle-button.is-active { color: var(--ember-strong); }
 
 .fa-main { flex: 1; min-width: 0; }
@@ -919,7 +874,7 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
 .fa-boot-error { color: var(--bad); font-size: 13.5px; }
 
 /* ------------------------------------------------------------------ */
-/* Nebula / presence                                                   */
+/* Live dot                                                            */
 
 .fa-live-dot {
   width: 7px;
@@ -931,77 +886,7 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
   flex: none;
   display: inline-block;
 }
-
-.fa-live { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 18px; }
-.fa-live-stage {
-  position: relative;
-  min-height: 390px;
-  padding: 16px 16px 40px;
-  border-radius: 16px;
-  border: 1px solid var(--border-strong);
-  overflow: hidden;
-  background:
-    radial-gradient(circle at 50% 42%, color-mix(in srgb, var(--ember) 14%, transparent), transparent 46%),
-    radial-gradient(circle at 20% 15%, rgba(70, 110, 220, 0.22), transparent 44%),
-    radial-gradient(circle at 84% 80%, rgba(120, 60, 190, 0.2), transparent 48%),
-    linear-gradient(160deg, #020612, #01040c);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-}
-.fa-live-orbit {
-  position: absolute;
-  width: 300px;
-  height: 300px;
-  border-radius: 50%;
-  border: 1px dashed rgba(160, 190, 255, 0.22);
-  animation: fa-spin 34s linear infinite;
-}
-.fa-live-orbit::before,
-.fa-live-orbit::after {
-  content: "";
-  position: absolute;
-  border-radius: 50%;
-  border: 1px solid rgba(160, 190, 255, 0.14);
-}
-.fa-live-orbit::before { inset: 38px; }
-.fa-live-orbit::after { inset: -42px; border-color: rgba(233, 116, 37, 0.22); }
-.fa-live-face {
-  position: relative;
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: clamp(10px, 1.8vw, 15px);
-  line-height: 1.38;
-  color: #ffe9c9;
-  text-shadow: 0 0 18px color-mix(in srgb, var(--ember) 75%, transparent), 0 0 42px rgba(233, 116, 37, 0.35);
-  white-space: pre;
-  animation: fa-float 5.5s ease-in-out infinite;
-  transition: transform 0.9s ease;
-  z-index: 2;
-}
-.fa-live-face.is-still { animation: none; }
-.fa-live-status {
-  position: absolute;
-  bottom: 14px;
-  left: 0;
-  right: 0;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: #b9c8e6;
-  z-index: 2;
-}
-.fa-live-side { display: flex; flex-direction: column; gap: 11px; }
-.fa-live-side h3 { font-size: 15px; font-weight: 600; }
 .fa-choice-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.fa-live-caption { padding: 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-2); display: flex; flex-direction: column; gap: 6px; }
-.fa-live-caption p { font-size: 13px; color: var(--text-soft); max-height: 150px; overflow-y: auto; white-space: pre-wrap; }
-.fa-voice-row { display: flex; gap: 8px; flex-wrap: wrap; }
-.fa-live-facts { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
-.fa-live-facts > div { display: flex; justify-content: space-between; gap: 12px; }
 
 /* ------------------------------------------------------------------ */
 /* Shared page pieces                                                  */
@@ -1132,8 +1017,6 @@ input[type="checkbox"] { width: auto; accent-color: var(--ember); }
 .fa-today-main, .fa-today-side { display: flex; flex-direction: column; gap: 16px; }
 .fa-title-with-count { display: inline-flex; align-items: center; gap: 8px; }
 .fa-count { min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--ember); color: #fff; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
-.fa-presence-promo { display: flex; align-items: center; gap: 13px; }
-.fa-presence-promo strong { display: block; font-size: 13px; text-transform: capitalize; }
 
 /* ------------------------------------------------------------------ */
 /* Approvals                                                           */
@@ -1553,8 +1436,6 @@ details.fa-note > summary > .fa-icon { vertical-align: -2px; margin-right: 6px; 
   .fa-crumb-current { max-width: 180px; }
   .fa-access-grid { grid-template-columns: minmax(0, 1fr); }
   .fa-fence-grid { grid-template-columns: minmax(0, 1fr); }
-  .fa-live { grid-template-columns: minmax(0, 1fr); }
-  .fa-live-stage { min-height: 320px; }
   .fa-form-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
@@ -1625,9 +1506,6 @@ details.fa-note > summary > .fa-icon { vertical-align: -2px; margin-right: 6px; 
    blurs the coloured character art, so only max-width caps them. */
 .fa-boot-nebula,
 .fa-landing-nebula { max-width: 100%; border: 1px solid var(--border-strong); border-radius: 12px; background: #02040a; }
-.fa-live-nebula { position: relative; z-index: 2; max-width: 100%; }
-.fa-presence-nebula { flex: none; border: 1px solid var(--border-strong); border-radius: 12px; background: #02040a; }
-.fa-nebula[data-reduced-motion="true"] { opacity: 0.95; }
 .fa-harness-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
 .fa-runner-card, .fa-lane-card, .fa-app-card { border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: var(--panel-2); display: grid; gap: 8px; }
 .fa-runner-head, .fa-lane-head, .fa-app-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -1635,94 +1513,11 @@ details.fa-note > summary > .fa-icon { vertical-align: -2px; margin-right: 6px; 
 .fa-lane-diff { max-height: 220px; overflow: auto; }
 .fa-skill-edit { display: grid; gap: 8px; margin-top: 8px; }
 
-
 /* ------------------------------------------------------------------ */
-/* Living nebula (spec 2) and tutor companion (spec 7)                 */
+/* Logo canvas                                                         */
 
 .fa-nebula { letter-spacing: 0; }
-.fa-nebula[data-morphing="true"] { filter: brightness(1.06); }
 
-/* Companion: a living nebula body that floats over the page with no card. It is
-   moved by transform (translate3d) from the roaming simulation, follows the
-   cursor at a friendly distance, and speaks in a small wisp bubble. */
-.fa-companion {
-  position: fixed;
-  inset: 0;
-  /* Behind all page content, above the page background (see .fa-app). */
-  z-index: -1;
-  pointer-events: none;
-  overflow: hidden;
-}
-.fa-companion-body {
-  position: absolute;
-  left: 0;
-  top: 0;
-  width: 203px;
-  height: 203px;
-  /* Click-through: clicks, hover and right-clicks reach the page beneath. Only the grab handle
-     takes the pointer (companion.css). Tutor.tsx fades the body while the pointer is over it. */
-  pointer-events: none;
-  filter: drop-shadow(0 0 14px rgba(40, 110, 190, 0.22));
-  transition: filter 0.3s ease, opacity 150ms ease;
-  will-change: transform;
-}
-/* Soft dark pool under the creature so its glyphs stay readable over cards. */
-.fa-companion-body::before {
-  content: "";
-  position: absolute;
-  inset: 6% 4%;
-  border-radius: 50%;
-  background: radial-gradient(closest-side, rgba(2, 5, 14, 0.62) 0%, rgba(2, 5, 14, 0.42) 45%, rgba(2, 5, 14, 0) 74%);
-  z-index: -1;
-  pointer-events: none;
-}
-/* The pointer is over the companion: nearly invisible, so it never hides what is under it. */
-.fa-companion-body.is-faded {
-  opacity: 0.08;
-}
-.fa-companion-body.is-asleep {
-  filter: drop-shadow(0 0 10px rgba(40, 80, 140, 0.16)) brightness(0.72) saturate(0.85);
-}
-.fa-companion-nebula {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.fa-companion-nebula .fa-nebula-canvas {
-  width: auto;
-  height: auto;
-  max-width: 100%;
-  max-height: 100%;
-  border-radius: 0;
-  background: transparent;
-}
-.fa-companion-bubble {
-  position: fixed;
-  max-width: 260px;
-  padding: 9px 13px;
-  border: 1px solid color-mix(in srgb, var(--teal) 40%, var(--border-strong));
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--surface-solid) 92%, transparent);
-  color: var(--text);
-  font-size: 12.5px;
-  line-height: 1.45;
-  box-shadow: var(--shadow-soft);
-  backdrop-filter: blur(6px);
-  animation: fa-companion-pop 0.28s cubic-bezier(0.2, 1.4, 0.4, 1);
-}
-.fa-companion-bubble.is-right { border-bottom-left-radius: 4px; }
-.fa-companion-bubble.is-left { border-bottom-right-radius: 4px; }
-@keyframes fa-companion-pop {
-  from { opacity: 0; transform: translateY(5px) scale(0.94); }
-  to { opacity: 1; transform: none; }
-}
-.fa-companion.is-reduced .fa-companion-body,
-.fa-companion.is-reduced .fa-companion-handle { transition: none; }
-@media (max-width: 720px) {
-  .fa-companion-bubble { max-width: 200px; }
-}
 /* ===== Work screen: collapsible sidebars and right utility panel ===== */
 .fa-work.is-left-collapsed .fa-sessions { display: none; }
 .fa-panel-rail { width: 26px; flex: none; border: none; border-left: 1px solid var(--border); background: color-mix(in srgb, var(--bg-deep) 38%, var(--bg)); color: var(--muted); display: flex; align-items: flex-start; justify-content: center; padding-top: 12px; cursor: pointer; }
@@ -1988,8 +1783,9 @@ details.fa-note > summary > .fa-icon { vertical-align: -2px; margin-right: 6px; 
   .fa-due { max-height: 30vh; overflow-y: auto; flex: none; }
 }
 
-/* The chat and its approval cards are always drawn over the companion (z-index 10 when it comes forward). */
+/* The chat and its approval cards stack above the rest of the page. */
 .fa-work-main,
 .fa-approval { position: relative; z-index: 20; }
 /* Solid, so nothing behind a card shows through its text. */
 .fa-approval, .fa-approval.is-pending { background-color: var(--surface-solid); }
+a.fa-button { text-decoration: none; }

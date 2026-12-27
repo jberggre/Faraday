@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { showPendingApproval, useFollowChat } from "../useFollowChat.ts";
 import { RunActivity } from "../RunActivity.tsx";
+import { openStepLabel } from "../runActivity.ts";
+import { emptySession } from "../emptySession.ts";
 import type { ReactNode } from "react";
 import { WorkspaceChips } from "./WorkspaceChips.tsx";
 import { Starters } from "./Starters.tsx";
@@ -15,12 +17,12 @@ import { requestPlan } from "../planTaskFlow.ts";
 import type { NotifyFn, Page, SessionDetail } from "../types.ts";
 import { SidebarRail, UtilityPanel } from "../panel/UtilityPanel.tsx";
 import { sideChatIds } from "../panel/shared.ts";
-import { isNoModelError, plainSendError } from "../sendError.ts";
+import { isNoModelError, isStepLimit, plainSendError } from "../sendError.ts";
 import { sendFirstMessage } from "../firstSend.ts";
+import { SlashCommands, parseSave, saveCommand } from "../SlashCommands.tsx";
 import { PendingChips, SentChips, useNoStrayDrops, usePendingFiles, type PendingFiles } from "../Attachments.tsx";
 import { usePanelLayout } from "../panel/usePanelLayout.ts";
-import { Badge, Button, Card, EmptyState, Icon, MarkdownText, fmtTime, statusTone, timeAgo } from "../ui.tsx";
-import { NebulaMark } from "../NebulaMark.tsx";
+import { Badge, Button, Card, CopyButton, EmptyState, Icon, MarkdownText, fmtTime, statusTone, timeAgo } from "../ui.tsx";
 import { ComposerResizeHandle } from "../ComposerResizeHandle.tsx";
 import { PictureCard } from "../pictures/PictureCard.tsx";
 import { DeleteChat } from "../DeleteChat.tsx";
@@ -35,7 +37,7 @@ const MODE_LABEL: Record<RunMode, string> = {
 };
 
 /** Tools that only look. Matches READ_ONLY_TOOLS in packages/kernel/src/serviceTypes.ts. */
-const LOOKING_TOOLS = new Set(["fs_read", "fs_read_range", "fs_outline", "fs_search", "fs_list", "git_status", "git_diff", "git_log", "memory_search"]);
+const LOOKING_TOOLS = new Set(["fs_read", "fs_read_range", "fs_outline", "fs_search", "fs_list", "git_status", "git_diff", "git_log", "memory_search", "chat_search"]);
 
 const MODE_HELP: Record<RunMode, string> = {
   build: "Build: the agent may change files and run commands, within your access level.",
@@ -68,6 +70,7 @@ const TOOL_LABEL: Record<string, string> = {
   web_fetch: "open web page",
   web_search: "search the web",
   memory_search: "search memory",
+  chat_search: "search earlier chats",
   update_plan: "update plan",
   ask_owner: "ask you",
 };
@@ -87,6 +90,7 @@ function Composer({
   onPlan,
   planning,
   onStop,
+  onAdd,
   stopping,
   placeholder,
   mode,
@@ -111,6 +115,8 @@ function Composer({
   onPlan?: () => void;
   planning?: boolean;
   onStop?: () => void;
+  /** While a run is working: sends what is typed into that run. */
+  onAdd?: () => void;
   stopping?: boolean;
   placeholder: string;
   mode: RunMode;
@@ -176,7 +182,10 @@ function Composer({
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
-            if (value.trim() && !busy && !disabled && !files.blocked) onSend();
+            if (!value.trim() || disabled) return;
+            if (running && onAdd) {
+              if (files.items.length === 0) onAdd();
+            } else if (!busy && !files.blocked) onSend();
           }
         }}
         onPaste={(e) => {
@@ -185,7 +194,7 @@ function Composer({
           e.preventDefault();
           files.add(Array.from(e.clipboardData.files));
         }}
-        placeholder={placeholder}
+        placeholder={running && onAdd ? "Add or correct something. Faraday reads it before its next step…" : placeholder} // placeholder-ok: visible input hint
         rows={3}
         disabled={disabled}
         aria-label="Message Faraday"
@@ -243,9 +252,16 @@ function Composer({
         <div className="fa-composer-right">
           <span className="fa-composer-hint">Enter sends · Shift+Enter new line</span>
           {running && onStop ? (
-            <Button variant="danger" size="md" onClick={onStop} disabled={stopping}>
-              {stopping ? "Stopping…" : "Stop"} <Icon name="x" size={15} />
-            </Button>
+            <span style={{ display: "inline-flex", gap: 8 }}>
+              <Button variant="danger" size="md" onClick={onStop} disabled={stopping}>
+                {stopping ? "Stopping…" : "Stop"} <Icon name="x" size={15} />
+              </Button>
+              {onAdd && (
+                <Button variant="primary" size="md" onClick={onAdd} disabled={disabled || !value.trim() || files.items.length > 0} title={files.items.length > 0 ? "Files go with your next message, not one added while working." : "Faraday reads this before its next step."}>
+                  Add <Icon name="send" size={15} />
+                </Button>
+              )}
+            </span>
           ) : (
             <>
               {onPlan && (
@@ -266,7 +282,7 @@ function Composer({
   );
 }
 
-function ToolCard({ event, finished }: { event: FaradayEvent; finished?: FaradayEvent }) {
+function ToolCard({ event, finished, stopped, waiting }: { event: FaradayEvent; finished?: FaradayEvent; stopped: boolean; waiting: boolean }) {
   const action = event.data.action as { summary?: string; preview?: { kind?: string; body?: string }; risk?: string; ownerAct?: boolean } | undefined;
   const denied = Boolean(finished?.data.denied);
   const ok = Boolean(finished?.data.ok);
@@ -280,7 +296,7 @@ function ToolCard({ event, finished }: { event: FaradayEvent; finished?: Faraday
         </span>
         <span className="fa-tool-name" title={str(event.data, "name")}>{TOOL_LABEL[str(event.data, "name")] ?? str(event.data, "name")}</span>
         <span className="fa-tool-summary">{summary}</span>
-        {pending && <Badge tone="warn">running</Badge>}
+        {pending && <Badge tone="warn">{openStepLabel(stopped, waiting)}</Badge>}
         {finished && denied && <Badge tone="bad">denied</Badge>}
         {finished && !denied && ok && (
           <Badge tone="ok">
@@ -374,6 +390,7 @@ export function WorkPage({
   openSession,
   trustPill,
   fullPhrase,
+  stopped,
   requestFullAccess,
   navigate,
   openWizard,
@@ -386,6 +403,7 @@ export function WorkPage({
   openSession: (id: string) => void;
   trustPill: ReactNode;
   fullPhrase: string | null;
+  stopped: boolean;
   requestFullAccess: () => void;
   navigate: (page: Page) => void;
   openWizard: () => void;
@@ -456,9 +474,10 @@ export function WorkPage({
     detail?.runs.some((run) => run.id === runId && run.status === "done" && run.mode === "build") === true &&
     !detail.events.some((e) => e.runId === runId && e.type === "tool.requested" && !LOOKING_TOOLS.has(String(e.data.name)));
   const activeRun = useMemo(() => {
-    if (!detail) return undefined;
+    // With Faraday stopped nothing is running, whatever the page last heard.
+    if (!detail || stopped) return undefined;
     return [...detail.runs].reverse().find((run) => !["done", "failed", "cancelled"].includes(run.status));
-  }, [detail]);
+  }, [detail, stopped]);
   const pendingApproval = detail ? detail.approvals.find((a) => a.status === "pending") : undefined;
   const busy = Boolean(activeRun) || sending || planning;
   const workspace = detail ? state.workspaces.find((w) => w.id === detail.session.workspaceId) : undefined;
@@ -524,8 +543,39 @@ export function WorkPage({
     </div>
   ) : null;
 
+  /** /help, /new, /stop and /save are done here and never sent. True when the text was one of them. */
+  const localCommand = (content: string, workspaceId: string | undefined): boolean => {
+    const word = content.trim().split(/\s+/)[0]!.toLowerCase();
+    if (word === "/help") return true;
+    if (word === "/new") {
+      setText("");
+      if (workspaceId) void startNewSession(workspaceId);
+      return true;
+    }
+    if (word === "/stop") {
+      setText("");
+      if (activeRun) void stopRun(activeRun.id);
+      return true;
+    }
+    if (word !== "/save") return false;
+    const save = parseSave(content);
+    if (!save || !workspaceId) {
+      setSendNotice("Type /save, a name, and the text to save. For example: /save tidy Sort the imports.");
+      return true;
+    }
+    void saveCommand(workspaceId, save.name, save.text, save.replace).then(
+      () => {
+        setText("");
+        notify(`Saved. Type /${save.name} to use it in this project.`, "ok");
+      },
+      (error: unknown) => setSendNotice(plainSendError(error instanceof Error ? error.message : String(error))),
+    );
+    return true;
+  };
+
   const send = async (sessionId: string, content: string, sendMode: RunMode = mode, attachments: string[] = []) => {
     if (!content.trim()) return;
+    if (localCommand(content, detail?.session.workspaceId)) return;
     if (prefs.access === "full" && !fullPhrase) {
       requestFullAccess();
       notify("Full access needs the typed confirmation phrase for each tab.", "info");
@@ -551,6 +601,20 @@ export function WorkPage({
       setSendNotice(plainSendError(error instanceof Error ? error.message : String(error)));
     } finally {
       setSending(false);
+    }
+  };
+
+  /** Sends a message into the run that is working now. */
+  const addToRun = async (runId: string, content: string) => {
+    if (!content.trim()) return;
+    if (localCommand(content, detail?.session.workspaceId)) return;
+    try {
+      await apiPost(`/runs/${runId}/add`, { text: content });
+      setText((typed) => (typed === content ? "" : typed));
+      setSendNotice(null);
+      await refresh();
+    } catch (error) {
+      setSendNotice(plainSendError(error instanceof Error ? error.message : String(error)));
     }
   };
 
@@ -582,7 +646,8 @@ export function WorkPage({
   };
 
   const startNewSession = async (workspaceId: string): Promise<void> => {
-    const id = await createSessionFor(workspaceId);
+    // An empty chat that is already there is used again, so clicking twice does not pile them up.
+    const id = emptySession(state.sessions, state.runs, workspaceId)?.id ?? (await createSessionFor(workspaceId));
     if (id) {
       openSession(id);
       setText("");
@@ -637,6 +702,7 @@ export function WorkPage({
   };
 
   const revert = async (runId: string) => {
+    if (!window.confirm("Put the files back as they were before this run? Changes made to them since are lost.")) return;
     try {
       const result = await apiPost<{ restored: number; skipped: string[] }>(`/runs/${runId}/revert`);
       notify(`Reverted ${result.restored} file(s).${result.skipped.length ? ` Skipped: ${result.skipped.join("; ")}` : ""}`, "ok");
@@ -769,7 +835,7 @@ export function WorkPage({
         </div>
         <div className="fa-session-list">
           {sessionsWithWorkspace.map(({ session, workspace: ws }) => {
-            const isActive = state.runs.some((r) => r.sessionId === session.id && !["done", "failed", "cancelled"].includes(r.status));
+            const isActive = !stopped && state.runs.some((r) => r.sessionId === session.id && !["done", "failed", "cancelled"].includes(r.status));
             return (
               <div key={session.id} className={`fa-session-item ${selectedSessionId === session.id ? "is-active" : ""}`}>
                 {renamingId === session.id ? (
@@ -830,18 +896,6 @@ export function WorkPage({
         {!selectedSessionId || !detail ? (
           <div className="fa-landing">
             <div className="fa-landing-inner">
-              <div className="fa-landing-mark">
-                <NebulaMark
-                  width={64}
-                  height={26}
-                  fontPx={6.5}
-                  mood="idle"
-                  persona={prefs.companion}
-                  reducedMotion={prefs.reducedMotion}
-                  label="Faraday, ready"
-                  className="fa-landing-nebula"
-                />
-              </div>
               <p className="fa-eyebrow">Work · {prefs.depth} depth</p>
               <h1>What can I help with?</h1>
               <p className="fa-landing-text">
@@ -867,6 +921,7 @@ export function WorkPage({
                     onAdd={() => setShowAdd((s) => !s)}
                   />
                   {/* Landing composer has no active sessionId yet until the first message creates one, so onPlan is omitted. */}
+                  <SlashCommands text={text} workspaceId={landingWorkspace || state.workspaces[0]?.id || ""} onPick={setText} />
                   <Composer
                     value={text}
                     onChange={(next) => {
@@ -878,7 +933,7 @@ export function WorkPage({
                     onSend={() => {
                       void (async () => {
                         const wsId = landingWorkspace || state.workspaces[0]?.id;
-                        if (!wsId) return;
+                        if (!wsId || localCommand(text, wsId)) return;
                         setSending(true);
                         try {
                           const result = await sendFirstMessage({
@@ -927,7 +982,7 @@ export function WorkPage({
                   <Starters onPick={(next) => { setText(next); setSendNotice(null); }} />
                   <p className="fa-muted fa-small fa-landing-folder">Files are saved in {(state.workspaces.find((w) => w.id === landingWorkspace) ?? state.workspaces[0])?.path}</p>
                   <p className="fa-landing-note">
-                    <Icon name="shield" size={14} /> {prefs.access === "ask" ? "Ask first: every write or command waits for your approval." : prefs.access === "auto" ? "Auto mode: routine sandboxed steps run; risky steps still ask." : "Full mode is on for this chat window. Protected files and sensitive actions still need you."}
+                    <Icon name="shield" size={14} /> {prefs.access === "ask" ? "Ask first: every write or command waits for your approval." : prefs.access === "auto" ? "Auto mode: routine sandboxed steps run; risky steps still ask." : fullPhrase ? "Full mode is on for this tab. Protected files and sensitive actions still need you." : <>Full is your saved default. Each tab needs the phrase first. <Button variant="subtle" size="sm" onClick={requestFullAccess}>Type the phrase</Button></>}
                   </p>
                 </>
               )}
@@ -946,7 +1001,7 @@ export function WorkPage({
                     {pendingApproval ? "waiting for you" : activeRun.status.replace("_", " ")}
                   </Badge>
                 ) : (
-                  <Badge tone="neutral">ready</Badge>
+                  <Badge tone="neutral">{stopped ? "Faraday stopped" : "ready"}</Badge>
                 )}
                 {detail.events.some((e) => e.type !== "session.created") && (
                   <Button variant="subtle" size="sm" onClick={() => void startNewSession(detail.session.workspaceId)}>
@@ -972,7 +1027,10 @@ export function WorkPage({
                           <Badge tone="neutral">{String(event.data.mode ?? "build")}</Badge>
                           <Badge tone={event.data.route === "private" ? "info" : "neutral"}>{String(event.data.route ?? "auto")}</Badge>
                         </div>
-                        <div className="fa-bubble">{String(event.data.prompt ?? "")}</div>
+                        <div className="fa-bubble">{String(event.data.typed ?? event.data.prompt ?? "")}</div>
+                        {typeof event.data.typed === "string" && event.data.typed !== `/${String(event.data.mode)} ${String(event.data.prompt)}` && (
+                          <details className="fa-muted fa-small"><summary>What Faraday was given</summary><pre className="fa-preview">{String(event.data.prompt ?? "")}</pre></details>
+                        )}
                         <SentChips refs={(event.data.attachments as AttachmentRef[] | undefined) ?? []} kept={detail.attachments ?? []} onRemoved={() => void refresh()} />
                       </div>
                     );
@@ -1028,6 +1086,21 @@ export function WorkPage({
                   }
                   if (event.type === "note") {
                     const kind = str(event.data, "kind");
+                    if (kind === "added") {
+                      const read = detail.events.some((item) => item.type === "note" && item.data.kind === "added-read" && item.data.id === event.data.id);
+                      const open = activeRun?.id === event.runId;
+                      return (
+                        <div className="fa-msg fa-msg-user" key={event.seq}>
+                          <div className="fa-msg-meta">
+                            <span>You</span>
+                            <span>{fmtTime(event.at)}</span>
+                            <Badge tone={read ? "neutral" : "warn"}>{read ? "added while working" : open ? "waiting for the next step" : "not read"}</Badge>
+                          </div>
+                          <div className="fa-bubble">{str(event.data, "text")}</div>
+                          {!read && !open && <p className="fa-muted fa-small">Faraday finished before reading this. Send it again if it still matters.</p>}
+                        </div>
+                      );
+                    }
                     if (kind === "route") {
                       return (
                         <div className="fa-note" key={event.seq}>
@@ -1118,7 +1191,7 @@ export function WorkPage({
                   }
                   if (event.type === "tool.requested") {
                     const toolCallId = str(event.data, "toolCallId");
-                    return <ToolCard key={event.seq} event={event} finished={toolsFinished.get(toolCallId)} />;
+                    return <ToolCard key={event.seq} event={event} finished={toolsFinished.get(toolCallId)} stopped={stopped} waiting={Boolean(pendingApproval) && event.runId === pendingApproval?.runId} />;
                   }
                   if (event.type === "tool.finished" || event.type === "tool.started") return null;
                   if (event.type === "approval.requested") {
@@ -1153,6 +1226,7 @@ export function WorkPage({
                           <strong>Faraday</strong>
                           <span>{str(event.data, "model")}</span>
                           <span>{fmtTime(event.at)}</span>
+                          <CopyButton text={str(event.data, "text")} label="Copy this reply" />
                         </div>
                         <div className="fa-assistant-bubble">
                           <MarkdownText text={str(event.data, "text")} />
@@ -1179,9 +1253,15 @@ export function WorkPage({
                           <strong>Run stopped</strong>
                           <p>{str(event.data, "error") || "The run was cancelled."}</p>
                           {event.type === "turn.failed" && !event.data.cancelled && !activeRun && lastPrompt && event.seq > lastPrompt.seq && (
-                            <Button variant="primary" size="sm" disabled={busy} onClick={() => void send(detail.session.id, String(lastPrompt.data.prompt ?? ""), mode, ((lastPrompt.data.attachments as AttachmentRef[] | undefined) ?? []).map((ref) => ref.id).filter((id) => detail.attachments?.includes(id)))}>
-                              Try again
-                            </Button>
+                            isStepLimit(str(event.data, "error")) ? (
+                              <Button variant="primary" size="sm" disabled={busy} onClick={() => void send(detail.session.id, "continue", detail.runs.find((run) => run.id === event.runId)?.mode ?? mode)}>
+                                Continue
+                              </Button>
+                            ) : (
+                              <Button variant="primary" size="sm" disabled={busy} onClick={() => void send(detail.session.id, String(lastPrompt.data.typed ?? lastPrompt.data.prompt ?? ""), mode, ((lastPrompt.data.attachments as AttachmentRef[] | undefined) ?? []).map((ref) => ref.id).filter((id) => detail.attachments?.includes(id)))}>
+                                Try again
+                              </Button>
+                            )
                           )}
                         </div>
                       </div>
@@ -1220,7 +1300,8 @@ export function WorkPage({
                   .map((question) => (
                     <QuestionCard key={question.id} question={question} refresh={refresh} notify={notify} />
                   ))}
-                {!activeRun && detail.events.some((e) => e.type === "note" && (e.data.kind === "personal" || (e.data.kind === "route" && e.data.private === true))) && (
+                {/* The same rule as the delete route: a local model alone does not make a chat private. */}
+                {!activeRun && (workspace?.private || detail.runs.some((run) => run.route === "private") || detail.events.some((e) => e.type === "note" && e.data.kind === "personal")) && (
                   <DeleteChat key={detail.session.id} sessionId={detail.session.id} notify={notify} onGone={() => { openSession(""); void refresh(); }} />
                 )}
                 <HandoffCard sessionId={detail.session.id} runs={detail.runs} refresh={refresh} notify={notify} navigate={navigate} />
@@ -1233,6 +1314,7 @@ export function WorkPage({
                   <Icon name="shield" size={14} /> An action is waiting for your decision. Show it
                 </button>
               )}
+              <SlashCommands text={text} workspaceId={detail.session.workspaceId} onPick={setText} />
               <Composer
                 value={text}
                 onChange={(next) => {
@@ -1245,6 +1327,7 @@ export function WorkPage({
                 onPlan={plansEnabled ? () => void planTask(detail.session.id, text) : undefined}
                 planning={planning}
                 onStop={activeRun ? () => void stopRun(activeRun.id) : undefined}
+                onAdd={activeRun ? () => void addToRun(activeRun.id, text) : undefined}
                 stopping={stopping}
                 running={Boolean(activeRun)}
                 placeholder={detail.session.title === "New session" ? `Ask in “${state.workspaces.find((w) => w.id === detail.session.workspaceId)?.name ?? "this workspace"}”…` : `Reply in “${detail.session.title}”…`} // placeholder-ok: visible input hint

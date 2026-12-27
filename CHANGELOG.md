@@ -2,11 +2,52 @@
 
 ## Unreleased
 
-- Security: private and "This computer only" text can no longer reach online models, a password is refused before it is kept, and an approval for a command lasts only for that chat.
+### Plans shared between providers
+
+- Off until a test with real helpers passes; `FARADAY_PLANS=1` turns it on. One task is split into parts; parts that don't need each other run at the same time,
+  shared between Claude Code and Antigravity, and each build is checked by the other.
+- A build part counts as done only when its changes are in the folder. A stopped plan can retry the unfinished parts.
+Security, from an outside review: a server started by a command can no longer take a port that Faraday or a model engine uses. A plugin now sees only system folders, its own package and what its command names, not other disks. The key is read from an address only by the event stream, is compared in constant time, and the page allows no inline script. Damaged copies of the keys file are hidden from sandboxes and removed after 30 days.
+
+Faraday reads PDF, Word and Excel files in a project, in parts when they are long, and finds words inside them. It makes and changes Word and Excel files after the usual approval, with undo. It never runs macros or follows what a file points to, and it writes no formula that reaches outside the file.
+
 Security: private chats and projects no longer reach online models through a remote or cloud Ollama model, a later turn, an outer project, a subagent, a Library document or a remembered fact. Passwords are refused in more wordings and in reminders. The data folder is closed to other accounts. A yes to a shell command is kept for one chat, not the project. Approval cards strip hidden text-direction characters and say when a preview is cut.
 
+- A job that changed code without testing it, or whose last test failed, now says so under the answer. Listing or reading files no longer counts as a test.
+- The model is told today's date, so it no longer guesses it.
+- A job that runs out of steps has a Continue button, and replies and code blocks have copy buttons.
+- The Library page says that matching documents can go to online models after the privacy checks.
+- A chat that must stay on this computer says why nothing can answer when the chosen model runs elsewhere.
+- Security: private and "This computer only" text can no longer reach online models, a password is refused before it is kept, and an approval for a command lasts only for that chat.
 - Linking Claude Code and Antigravity: a harmless warning no longer fails the check, the waiting card says where to paste a code, and a closed sign-in window is noticed.
 - Security: a paired device can no longer get past its limits with an unusual address, such as a doubled slash.
+- A model on your computer can search your earlier chats when you refer to one. Private chats, chats that read your files, mail or calendar, and deleted chats are left out, and online models, scheduled jobs and helpers never get the search.
+- Faraday itself now warns when a reply draft goes to a different address from the sender.
+- A calendar address on the internet can no longer redirect Faraday to a service on this computer.
+- A sender name written to look like an address can no longer choose where a reply draft goes.
+- A crafted calendar can no longer freeze Faraday while it is read.
+- A crafted HTML mail can no longer freeze Faraday while it is read.
+- A mission or loop no longer keeps the words of a turn that read mail in its own record, which disconnecting does not erase.
+- A chat that carried on from a mail chat stays limited to reading and drafting after the first chat is deleted.
+- The helper no longer makes ideas from a chat that has read mail or calendar entries.
+- The helper no longer offers a reminder for a date that a newer saved fact replaced.
+- Going back to an older version with its copy of chats and settings no longer lets a removed phone in again, or turns phone access back on.
+- README and the Connect page now say that undo covers files a run writes or edits, not what commands change.
+- A chat that is already working refuses a second request until it ends or is stopped.
+- Faraday now keeps its data folder and database readable by your account only, and says so plainly when it cannot write there.
+- Unknown access or route values and a title that is not text are refused, and a refused path says whether it is a protected path or a place where keys are kept.
+- The command line refuses a bad --port and an unknown option, says what a job needs, and a refused work run leaves no empty chat.
+- Escape closes dialogs, and New session opens the empty chat that is already there.
+- The page no longer shows work as running after Faraday stops, and a step waiting for approval says so.
+- Stop at the first project-rules question now ends the run instead of bringing up a second question.
+- faraday stop and status find a running Faraday even when control.json is damaged.
+- Very long command output says how many lines were not kept and counts lines from the true start.
+- A job or loop schedule with a bad time, kind or number is refused with the reason instead of running at a made-up time.
+- Asking for something every week or day no longer also makes a one-off task, and the same task is not set up twice in one run.
+- A scheduled job that comes due during a model benchmark now runs when the benchmark ends instead of being dropped.
+- Turning on Full access no longer saves it for other tabs, and a tab whose saved default is Full says so and offers the phrase box.
+- A setting or model changed from the command line is picked up by the running app instead of being undone by its next save.
+- A model reply can take as long as the time limit you set, past 300 seconds, and a reply that runs out of time says it timed out.
 - A finished answer given near the step limit is kept, marked as not tested, instead of being lost to the request to run a check.
 - File search and the file list now say when they skipped files or stopped early, so "No matches" is not read as "not there".
 - A damaged settings file is kept aside instead of being replaced, and Faraday says so. After a damaged faraday.json every project stays on this computer until you save your privacy settings again.
@@ -14,7 +55,14 @@ Security: private chats and projects no longer reach online models through a rem
 - Deleting a private chat now also removes its activity-log lines, and rewrites the database, its log, the safety copies and backups made by hand so its text is not left in them.
 - A correct answer that mentions images is no longer replaced by "No new picture was made". The note is only added under a claim of a made picture, and only when picture making is on.
 - Security: every tool that reads files now skips sign-in, key and token files, and a paired device can no longer pair or remove other devices.
+- The helper now finishes some work itself: reminders from dates it finds, tidying Downloads (can be undone), one list of what is open in your files, and short messages checked against the file. Downloads is off until you turn it on. Two "No thanks" in a row stop that kind for a month.
+- A read of a data file (CSV, TSV, JSON, log) says that the line numbers are not in the file. A small model took them for data and wrote scripts that failed.
+- A command that succeeds without any output now says that it printed nothing, so a small model changes something instead of running it again.
+- The model check has a harder set of 14 jobs: `--set hard`.
 - Security: helper sign-ins stay out of reach of tools, commands and helpers in a project that holds your home folder, and sign-in addresses are not kept in saved text.
+- Mail and calendar, read only: connect them on the Connect page (app password and calendar address), then ask what is on tomorrow or what needs a reply. Only local models see them. Reply drafts wait in the outbox for you to send. A chat that has read them does not run, change, send, remember or schedule anything.
+- Your phone: pair it by scanning a code under Connect, then chat, watch, stop and approve from it over your own Tailscale network. Off until turned on. A paired device's key now reaches only the phone screens, and this computer's own key is refused from any other name.
+- `faraday update` installs a newer published release after you say yes, and `faraday update back` returns to the one before. Settings shows when one is ready.
 - Setup, "What to try": a built-in list of models from known makers with sizes, licenses and one recommendation. The Hugging Face search behind it now offers only models from known makers.
 - Allowances: a share left is shown only when use was counted or the service reported it. Services that are not connected are listed apart, with no bar.
 - Today names the model that answers instead of counting routes, and Paired devices no longer says Tailscale is ready.

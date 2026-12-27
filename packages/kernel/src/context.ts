@@ -4,12 +4,18 @@
 import { createHash } from "node:crypto";
 import type { AgentRole, Fact, KnowledgeDoc, RunMode, SkillRecord, Workspace } from "@faraday/protocol";
 import type { ModelMessage, ModelToolSpec } from "./models.ts";
+import { factBlock } from "./factPick.ts";
+import { foldHistory } from "./historyFold.ts";
 
 export interface ContextInput {
+  /** Puts Library text with the newest message instead of in the instructions. */
+  knowledgeLast?: boolean;
+  shortToolList?: boolean;
   workspace: Workspace;
   agent: AgentRole;
   mode: RunMode;
   tools: ModelToolSpec[];
+  /** The facts that fit this message (factPick.ts). They go with the message, not into the start of the request. */
   memories: Fact[];
   skills?: SkillRecord[];
   knowledge?: KnowledgeDoc[];
@@ -21,6 +27,12 @@ export interface ContextInput {
   compactionThreshold?: number;
   /** The project's own rule file, already checked and cut (see projectRules.ts). Stable for a given file. */
   projectNotes?: string;
+  /** How many of the oldest messages the last turn had already summarized. */
+  summarizedBefore?: number;
+  /** Real tokens for each estimated one, from the model server's own counts. 1 when it has given none. */
+  countScale?: number;
+  /** The day the message is sent. It goes with the message, so the start of the request stays the same from day to day. */
+  today?: Date;
 }
 
 export interface HistoryItem {
@@ -38,6 +50,8 @@ export interface CompiledContext {
   estimatedTokens: number;
   budgetTokens: number;
   compacted: boolean;
+  /** How many of the oldest messages are summarized, to pass back in next turn. */
+  summarized: number;
   notes: string[];
 }
 
@@ -61,15 +75,8 @@ export function compileContext(input: ContextInput): CompiledContext {
     `Active role: ${input.agent.name}. Mandate: ${input.agent.mandate}`,
     `Workspace: ${input.workspace.name}`,
     "Tools available:",
-    ...input.tools.map((tool) => `- ${tool.name}: ${tool.description}`),
+    ...(input.shortToolList ? [input.tools.map((tool) => tool.name).join(", ")] : input.tools.map((tool) => `- ${tool.name}: ${tool.description}`)),
   ].join("\n");
-
-  const memoryText =
-    input.memories.length > 0
-      ? `Owner memory (sourced, may be incomplete):\n${input.memories
-          .map((fact) => `- [${fact.scope}] ${fact.text} (source: ${fact.source})`)
-          .join("\n")}`
-      : "";
 
   const skillText =
     input.skills && input.skills.length > 0
@@ -104,8 +111,7 @@ export function compileContext(input: ContextInput): CompiledContext {
     skillText,
     workspaceText,
     modeText,
-    memoryText,
-    knowledgeText,
+    input.knowledgeLast ? "" : knowledgeText,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -113,37 +119,35 @@ export function compileContext(input: ContextInput): CompiledContext {
   const prefixHash = createHash("sha256").update(prefix).digest("hex").slice(0, 16);
   const threshold = Math.max(0.2, Math.min(0.9, input.compactionThreshold ?? 0.6));
   const budgetTokens = Math.max(2000, Math.floor(input.modelWindow * threshold));
-  const systemTokens = estimateTokens(prefix);
-  const requestTokens = estimateTokens(input.prompt);
-  const historyBudget = Math.max(1000, budgetTokens - systemTokens - requestTokens - 500);
-
-  let history = [...input.history];
-  let historyTokens = history.reduce((sum, item) => sum + estimateTokens(item.content) + 4, 0);
-  let compacted = false;
-  const dropped: string[] = [];
-  while (historyTokens > historyBudget && history.length > 0) {
-    // The oldest goes first. A message with an attached file stays while anything older than the last exchange can go.
-    const plain = history.findIndex((entry, i) => !entry.pinned && i < history.length - 2);
-    const [item] = history.splice(Math.max(0, plain), 1);
-    if (item) {
-      dropped.push(`${item.role}: ${item.content}`);
-      historyTokens -= estimateTokens(item.content) + 4;
-      compacted = true;
-    }
-  }
-  if (dropped.length > 0) {
-    notes.push(`Compacted ${dropped.length} older message(s) into a summary.`);
-    const summary = `Earlier conversation summary (lossy):\n${dropped
-      .join("\n")
-      .slice(0, Math.max(600, Math.min(2400, Math.floor(historyBudget / 4))))}`;
-    history = [{ role: "assistant", content: summary }, ...history];
+  const scale = Math.ceil(Math.max(1, input.countScale ?? 1) * 10) / 10;
+  const count = (text: string): number => Math.ceil(estimateTokens(text) * scale);
+  // The tools' parameters are sent too, and take room like any other text.
+  const toolTokens = input.tools.length > 0 ? count(JSON.stringify(input.tools.map((tool) => tool.parameters ?? {}))) : 0;
+  // Sent with the newest message, a change of topic leaves what the model has already read as it was.
+  const asked = [input.knowledgeLast ? knowledgeText : "", input.prompt, factBlock(input.memories)].filter(Boolean).join("\n\n");
+  // Not counted below: a dozen tokens, and counting them would make the recorded size change with the day of the week.
+  const request = [input.today ? todayLine(input.today) : "", asked].filter(Boolean).join("\n\n");
+  const systemTokens = count(prefix);
+  const requestTokens = count(asked);
+  const folded = foldHistory(input.history, {
+    budget: budgetTokens,
+    // Knowledge and the message change from turn to turn, so they are left out of where the cut falls.
+    fixed: systemTokens - (knowledgeText && !input.knowledgeLast ? count(knowledgeText) : 0) + toolTokens,
+    now: systemTokens + toolTokens + requestTokens,
+    count,
+    before: input.summarizedBefore ?? 0,
+  });
+  const { history, historyTokens } = folded;
+  const compacted = folded.dropped > 0;
+  if (compacted) {
+    notes.push(`Compacted ${folded.dropped} older message(s) into a summary.`);
     notes.push("Compaction is lossy; ask if an earlier detail matters.");
   }
 
   const messages: ModelMessage[] = [
     { role: "system", content: prefix },
     ...history.map((item) => ({ role: item.role, content: item.content, ...(item.images?.length ? { images: item.images } : {}) }) as ModelMessage),
-    { role: "user", content: input.prompt, ...(input.images?.length ? { images: input.images } : {}) },
+    { role: "user", content: request, ...(input.images?.length ? { images: input.images } : {}) },
   ];
 
   const segmentSizes = {
@@ -158,18 +162,29 @@ export function compileContext(input: ContextInput): CompiledContext {
     estimatedTokens: Object.values(segmentSizes).reduce((a, b) => a + b, 0),
     budgetTokens,
     compacted,
+    summarized: folded.summarized,
     notes,
   };
+}
+
+/** Without this a model guesses the date from what it learned, often a year or more behind. */
+export function todayLine(day: Date): string {
+  return `[Today is ${day.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}.]`;
 }
 
 // Prose runs about 4 characters to a token. Code and markup, with more symbols per word, split into more
 // tokens, so text where more than 30% of the characters are symbols is counted at 3 characters a token.
 const SYMBOL_CHARACTER = /[^\p{L}\p{N}\s]/gu;
 
+// Chinese, Japanese, Korean and Thai have no spaces to group by: about a token for each character.
+const DENSE_CHARACTER = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\u3000-\u303f\uff00-\uffef]/gu;
+
 export function estimateTokens(text: string): number {
+  const dense = (text.match(DENSE_CHARACTER) ?? []).length;
+  const rest = text.length - dense;
   const symbols = (text.match(SYMBOL_CHARACTER) ?? []).length;
-  const charsPerToken = text.length > 0 && symbols / text.length > 0.3 ? 3 : 4;
-  return Math.ceil(text.length / charsPerToken);
+  const charsPerToken = rest > 0 && symbols / text.length > 0.3 ? 3 : 4;
+  return dense + Math.ceil(rest / charsPerToken);
 }
 
 export function historyFromEvents(
@@ -179,6 +194,10 @@ export function historyFromEvents(
   for (const event of events) {
     if (event.type === "turn.started" && typeof event.data.prompt === "string") {
       out.push({ role: "user", content: event.data.prompt, ...(event.data.attachments ? { data: event.data } : {}) });
+    }
+    // Added while a run was working, and only once the run had read it.
+    if (event.type === "note" && event.data.kind === "added-read" && typeof event.data.text === "string") {
+      out.push({ role: "user", content: event.data.text });
     }
     if (event.type === "assistant.message" && typeof event.data.text === "string") {
       out.push({ role: "assistant", content: event.data.text });

@@ -21,7 +21,7 @@ import type {
   Grant,
   HandoffRecord,
   JobRecord,
-  JobSchedule,
+  JobSchedule, WatchSpec,
   KnowledgeDoc,
   LaneRecord,
   MetricEntry,
@@ -204,6 +204,7 @@ export class Store {
     if (!laneNames.has("tokens")) this.db.exec("ALTER TABLE lanes ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0");
     if (!laneNames.has("cost_usd")) this.db.exec("ALTER TABLE lanes ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0");
     if (!this.all<{ name: string }>("PRAGMA table_info(jobs)").some((c) => c.name === "kind")) this.db.exec("ALTER TABLE jobs ADD COLUMN kind TEXT");
+    if (!this.all<{ name: string }>("PRAGMA table_info(jobs)").some((c) => c.name === "watch_json")) this.db.exec("ALTER TABLE jobs ADD COLUMN watch_json TEXT");
     const benchCols = new Set(this.all<{ name: string }>("PRAGMA table_info(model_bench)").map((c) => c.name));
     if (!benchCols.has("status")) this.db.exec("ALTER TABLE model_bench ADD COLUMN status TEXT NOT NULL DEFAULT 'ok'");
     // Window folder, so a closed window can be reopened in the same folder after a restart.
@@ -544,6 +545,8 @@ export class Store {
       );
       this.exec("UPDATE approvals SET status = 'expired', decided_at = ? WHERE run_id = ? AND status = 'pending'", now, row.id);
       this.exec("UPDATE questions SET status = 'cancelled' WHERE run_id = ? AND status = 'pending'", row.id);
+      // A scheduled job whose run was cut off has failed, so a watch on that job can say so.
+      this.exec("UPDATE jobs SET last_status = 'failed' WHERE last_status = 'started' AND last_session_id = ?", row.session_id);
     }
     return rows.map((row) => ({ id: row.id, sessionId: row.session_id }));
   }
@@ -800,7 +803,7 @@ export class Store {
   }
 
   listFacts(limit = 200): Fact[] {
-    return this.all<Row>("SELECT * FROM facts ORDER BY created_at DESC LIMIT ?", limit).map(mapFact);
+    return this.all<Row>("SELECT * FROM facts ORDER BY created_at DESC, rowid DESC LIMIT ?", limit).map(mapFact);
   }
 
   setFactPrivacy(id: string, privacy: Fact["privacy"]): void {
@@ -1166,7 +1169,7 @@ export class Store {
 
   createJob(job: JobRecord): JobRecord {
     this.exec(
-      "INSERT INTO jobs (id, title, prompt, workspace_id, schedule_json, access, route, mode, enabled, created_at, next_run_at, last_run_at, last_status, last_session_id, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO jobs (id, title, prompt, workspace_id, schedule_json, access, route, mode, enabled, created_at, next_run_at, last_run_at, last_status, last_session_id, kind, watch_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       job.id,
       job.title,
       job.prompt,
@@ -1182,6 +1185,7 @@ export class Store {
       job.lastStatus ?? null,
       job.lastSessionId ?? null,
       job.kind ?? null,
+      job.watch ? JSON.stringify(job.watch) : null,
     );
     return job;
   }
@@ -1200,7 +1204,7 @@ export class Store {
     if (!current) return undefined;
     const next: JobRecord = { ...current, ...patch };
     this.exec(
-      "UPDATE jobs SET title = ?, prompt = ?, workspace_id = ?, schedule_json = ?, access = ?, route = ?, mode = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_status = ?, last_session_id = ? WHERE id = ?",
+      "UPDATE jobs SET title = ?, prompt = ?, workspace_id = ?, schedule_json = ?, access = ?, route = ?, mode = ?, enabled = ?, next_run_at = ?, last_run_at = ?, last_status = ?, last_session_id = ?, watch_json = ? WHERE id = ?",
       next.title,
       next.prompt,
       next.workspaceId ?? null,
@@ -1213,6 +1217,7 @@ export class Store {
       next.lastRunAt ?? null,
       next.lastStatus ?? null,
       next.lastSessionId ?? null,
+      next.watch ? JSON.stringify(next.watch) : null,
       id,
     );
     return next;
@@ -1708,6 +1713,7 @@ function mapJob(row: Row): JobRecord {
   return {
     id: str(row.id),
     ...(row.kind === "reminder" ? { kind: "reminder" as const } : {}),
+    ...(row.kind === "watch" ? { kind: "watch" as const, watch: parseJson<WatchSpec | undefined>(row.watch_json, undefined) } : {}),
     title: str(row.title),
     prompt: str(row.prompt),
     workspaceId: optStr(row.workspace_id),

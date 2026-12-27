@@ -101,7 +101,7 @@ export function BrowserCard({ notify }: { notify: NotifyFn }) {
                   Open the window to sign in
                 </Button>
               </div>
-              <p className="fa-small-note">Sites you sign in to are only shown to models on this computer.</p>
+              <p className="fa-small-note">Faraday's own window opens with short instructions. Type a site's address at the top, sign in, then close the window. Sites you sign in to are only shown to models on this computer.</p>
             </>
           )}
 

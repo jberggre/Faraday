@@ -1,6 +1,7 @@
 // The network a command or plugin is given: none of this computer's. Its own empty network holds a small relay, which
 // reaches the outside only through the proxy in egress.ts (public addresses, and any the owner listed). A server the
-// program starts is offered to this computer on the same port, so a page it serves can still be opened.
+// program starts is offered to this computer on the same port, so a page it serves can still be opened. A port that
+// Faraday or a model engine is expected on is never opened: whatever answered there would be taken for it.
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
@@ -11,13 +12,25 @@ import { INSIDE_RELAY, RELAY_SCRIPT, startEgress } from "./egress.ts";
 const INSIDE = "/tmp/faraday-way";
 const INSIDE_NODE = "/tmp/faraday-node";
 const MOST_PORTS = 20;
+const MOST_WAITING = 64;
+const WAIT_MS = 10_000;
+/** Faraday, Ollama, ComfyUI, LM Studio and Jan. The caller adds the ones in Faraday's settings. */
+const KEPT_PORTS = [3210, 11434, 8188, 1234, 1337];
 const LOOPBACK = /^(?:127\.0\.0\.1|localhost):(\d+)$/;
+
+/** Every port on this computer that the settings name, such as a model engine's. */
+export const loopbackPorts = (settings: unknown): number[] =>
+  [...(JSON.stringify(settings) ?? "").matchAll(/(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)/g)].map((found) => Number(found[1]));
 
 export interface WayOutOptions {
   /** "host:port" entries the owner allowed, over and above public addresses. */
   allow?: string[];
   /** Offer servers the program starts to this computer. */
   inbound?: boolean;
+  /** More ports that are never offered. */
+  keep?: number[];
+  /** How long a caller waits for the program to take the connection. */
+  waitMs?: number;
 }
 
 export interface WayOut {
@@ -32,7 +45,8 @@ export function openWayOut(options: WayOutOptions = {}): WayOut {
   const folder = mkdtempSync(join(tmpdir(), "faraday-way-"));
   const egress = startEgress({ allow: options.allow ?? [] }, join(folder, "out.sock"));
   const forward = (options.allow ?? []).flatMap((entry) => LOOPBACK.exec(entry)?.[1] ?? []).map(Number);
-  const inbound = options.inbound ? offerPorts(join(folder, "in.sock")) : null;
+  const keep = new Set([...KEPT_PORTS, Number(process.env.FARADAY_PORT), ...(options.keep ?? [])]);
+  const inbound = options.inbound ? offerPorts(join(folder, "in.sock"), keep, options.waitMs ?? WAIT_MS) : null;
   return {
     args: [
       "--ro-bind", folder, INSIDE,
@@ -50,10 +64,11 @@ export function openWayOut(options: WayOutOptions = {}): WayOut {
 }
 
 /** Listens for the relay. It names the ports the program listens on; each is opened here and connections are joined. */
-function offerPorts(socketPath: string): { close(): void } {
+function offerPorts(socketPath: string, keep: Set<number>, waitMs: number): { close(): void } {
   const open = new Set<Socket>();
   const listening = new Map<number, Server>();
   const waiting = new Map<number, Socket>();
+  const told = new Set<number>();
   let next = 0;
   let closed = false;
   const track = (socket: Socket) => {
@@ -69,11 +84,22 @@ function offerPorts(socketPath: string): { close(): void } {
     }
     for (const port of ports.slice(0, MOST_PORTS)) {
       if (closed || listening.has(port) || !Number.isInteger(port) || port < 1024 || port > 65535) continue;
+      if (keep.has(port)) {
+        if (!told.has(port)) control.write(`kept ${port}\n`);
+        told.add(port);
+        continue;
+      }
       const server = createServer((client) => {
         track(client);
+        if (waiting.size >= MOST_WAITING || !control.writable) return void client.destroy();
         client.pause();
-        waiting.set(++next, client);
-        control.write(`dial ${next} ${port}\n`);
+        const id = ++next;
+        waiting.set(id, client);
+        const late = setTimeout(() => client.destroy(), waitMs);
+        late.unref();
+        client.once("close", () => (clearTimeout(late), waiting.delete(id)));
+        client.once("faraday:taken", () => clearTimeout(late));
+        control.write(`dial ${id} ${port}\n`);
       });
       // Taken already, by Faraday or something of the owner's: theirs stays.
       server.on("error", () => listening.delete(port));
@@ -98,6 +124,7 @@ function offerPorts(socketPath: string): { close(): void } {
           const client = waiting.get(Number(line.slice(5)));
           waiting.delete(Number(line.slice(5)));
           if (!client) return void socket.destroy();
+          client.emit("faraday:taken");
           if (head) client.write(head, "latin1");
           client.pipe(socket);
           socket.pipe(client);

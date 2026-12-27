@@ -6,6 +6,19 @@ import { TOOL_RESULT_CAP } from "./context.ts";
 
 const KEEP = 12;
 
+const CUT = /^\[first (\d+) lines not kept\]$/;
+
+/** Each line with its number in the full output. A note of cut lines has none, and the numbers go on after them. */
+function numbered(output: string): { lines: Array<{ text: string; number: number | null }>; total: number } {
+  let total = 0;
+  const lines = output.split("\n").map((text) => {
+    const cut = CUT.exec(text);
+    total += cut ? Number(cut[1]) : 1;
+    return { text, number: cut ? null : total };
+  });
+  return { lines, total };
+}
+
 /** Saves the output and returns what the tool replies. The note comes first, because the middle and end may be cut. */
 export function keepOutput(outputs: Map<string, string> | undefined, output: string, hint: string | null): string {
   const notes: string[] = [];
@@ -13,7 +26,7 @@ export function keepOutput(outputs: Map<string, string> | undefined, output: str
     const id = `cmd_${1 + Math.max(0, ...[...outputs.keys()].map((key) => Number(key.slice(4))))}`;
     outputs.set(id, output);
     for (const old of [...outputs.keys()].slice(0, -KEEP)) outputs.delete(old);
-    notes.push(`[Long output, ${output.split("\n").length} lines, kept as ${id}. To see more of it use process with action=logs id=${id} and find or lines. Do not run the command again just to read it.]`);
+    notes.push(`[Long output, ${numbered(output).total} lines, kept as ${id}. To see more of it use process with action=logs id=${id} and find or lines. Do not run the command again just to read it.]`);
   }
   if (hint) notes.push(`[${hint}]`);
   return [...notes, clampText(output, 40_000)].join("\n");
@@ -25,7 +38,8 @@ const LINES_BELOW = { few: 16, many: 2 };
 
 /** Part of a kept output: the lines with some text in them and some lines after each, or the last lines. */
 export function readOutput(id: string, output: string, options: { lines?: number; find?: string }): string {
-  const all = output.split("\n");
+  const { lines: kept, total } = numbered(output);
+  const all = kept.map((line) => line.text);
   const wanted = Math.max(1, options.lines ?? 80);
   let shown: number[];
   if (options.find) {
@@ -34,7 +48,7 @@ export function readOutput(id: string, output: string, options: { lines?: number
     const below = hits.length <= FEW_HITS ? LINES_BELOW.few : LINES_BELOW.many;
     const near = new Set(hits.flatMap((hit) => Array.from({ length: below + 1 }, (_, i) => hit + i)));
     shown = [...near].filter((i) => i < all.length).sort((a, b) => a - b).slice(0, wanted);
-    if (shown.length === 0) return `${id}: no line contains "${options.find}" (${all.length} lines).`;
+    if (shown.length === 0) return `${id}: no line contains "${options.find}" (${total} lines).`;
   } else shown = all.map((_, i) => i).slice(-wanted);
-  return [`${id}: ${shown.length} of ${all.length} lines`, ...shown.map((i) => `${i + 1}\t${all[i]}`)].join("\n");
+  return [`${id}: ${shown.length} of ${total} lines`, ...shown.map((i) => (kept[i].number === null ? all[i] : `${kept[i].number}\t${all[i]}`))].join("\n");
 }

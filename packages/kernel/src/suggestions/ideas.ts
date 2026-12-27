@@ -12,6 +12,7 @@ export const SHOW_SCORE = 3.5;
 /** And before a draft is made without asking, where the owner has turned that on. */
 export const DRAFT_SCORE = 4;
 
+// The model offers these. The other kinds are offered by fixed rules only.
 const MAKERS: Maker[] = ["none", "files", "code", "design"];
 
 const SYSTEM = `You are Faraday, a proactive helper that runs on its owner's computer. The owner did not ask for anything right now. You look at what is going on and find ways to help that they would thank you for.

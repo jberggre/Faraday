@@ -36,7 +36,7 @@ test("a claim to be finished does not count while the last change is unchecked",
   env.service.updateHarness({ maxSteps: 2 });
   const { result } = await env.run([edit("a.mjs"), { text: "FINISHED\nAll good." }]);
   assert.equal(result.status, "failed");
-  assert.match(result.text, /not checked/);
+  assert.match(result.text, /not tested/);
 });
 
 test("when the model gives no report, Faraday writes one from what happened, and runs nothing more", live, async (t) => {
@@ -89,6 +89,6 @@ test("an answer given just before the last step is kept, and said to be untested
   assert.equal(result.status, "done", result.error);
   assert.equal(record?.status, "done");
   assert.ok(result.text.startsWith(answer), result.text);
-  assert.match(result.text, /Not tested/);
+  assert.match(result.text, /not tested/);
   assert.equal(requests.length, 2);
 });

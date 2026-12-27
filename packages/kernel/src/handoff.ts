@@ -168,7 +168,7 @@ export async function startHandoff(service: FaradayService, input: HandoffInput)
   if (!workspace) throw new Error("Workspace not found.");
   if (service.autonomyState().stopped) throw new Error("STOP is on. Nothing was sent.");
   if (service.store.listRuns(50).some((run) => run.workspaceId === workspace.id && ACTIVE.has(run.status))) throw new Error("A task is still running in this project. Wait for it to finish. Nothing was sent.");
-  const fence = checkOutbound(policyOf(service.config.config.privacy), { text: prompt, privateProject: workspace.private });
+  const fence = checkOutbound(policyOf(service.config.config.privacy), { text: prompt, privateProject: workspace.private, work: true });
   if (fence.blocked) throw new Error(`Privacy checks blocked this: ${fence.reason} Nothing was sent.`);
 
   service.audit("handoff.approved", `Owner approved handing a job to ${helper.name}`, { sessionId: input.sessionId, runId: input.runId, data: { helperId: helper.id, mode: offer.mode, confined: offer.confined } });
@@ -184,6 +184,7 @@ export async function startHandoff(service: FaradayService, input: HandoffInput)
         prompt,
         mode: offer.mode,
         sessionId: input.sessionId,
+        canAsk: true,
         timeoutMs: HANDOFF_TIMEOUT_MS,
         onStart: (id) => {
           runId = id;

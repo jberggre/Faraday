@@ -9,7 +9,6 @@ const PROMPT = "Jump to a page or action…";
 
 export interface PaletteHandlers {
   onNavigate: (page: Page) => void;
-  onOpenLive: () => void;
   onRefresh: () => void;
   onProveSandbox: () => void;
 }
@@ -26,7 +25,6 @@ export function CommandPalette({ nav, handlers, onClose }: { nav: PaletteNavItem
     const runners: Record<string, () => void> = {
       "open-work": () => handlers.onNavigate("work"),
       "go-control": () => handlers.onNavigate("control"),
-      live: handlers.onOpenLive,
       refresh: handlers.onRefresh,
       sandbox: handlers.onProveSandbox,
     };

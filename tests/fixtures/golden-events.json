@@ -264,7 +264,7 @@
               "runId": "<id-5>",
               "kind": "check",
               "title": "check: passed",
-              "body": "$ node -e 0\nexit 0 · <ms> · sandboxed"
+              "body": "$ node -e 0\nexit 0 · <ms> · sandboxed\nThe command printed nothing."
             }
           }
         },
@@ -277,7 +277,7 @@
             "name": "check",
             "command": "node -e 0",
             "passed": true,
-            "output": "$ node -e 0\nexit 0 · <ms> · sandboxed"
+            "output": "$ node -e 0\nexit 0 · <ms> · sandboxed\nThe command printed nothing."
           }
         },
         {
@@ -286,7 +286,7 @@
             "toolCallId": "<id-6>",
             "name": "run_check",
             "ok": true,
-            "output": "$ node -e 0\nexit 0 · <ms> · sandboxed"
+            "output": "$ node -e 0\nexit 0 · <ms> · sandboxed\nThe command printed nothing."
           }
         },
         {

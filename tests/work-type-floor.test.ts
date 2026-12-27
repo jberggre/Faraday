@@ -15,7 +15,7 @@ function sourceFiles(dir: string): string[] {
 }
 
 test("no stylesheet sets text below 11 px", () => {
-  for (const file of ["styles.css", "companion.css"]) {
+  for (const file of ["styles.css"]) {
     const css = readFileSync(join(webSrc, file), "utf8");
     const small = [...css.matchAll(/font-size:\s*(\d+(?:\.\d+)?)px/g)].map((m) => Number(m[1])).filter((px) => px < 11);
     assert.deepEqual(small, [], `${file} has font sizes under 11 px`);

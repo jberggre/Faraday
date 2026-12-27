@@ -42,3 +42,8 @@ tests/web-fetch.test.ts:lan-ip
 tests/network-shut.test.ts:lan-ip
 tests/pictures.test.ts:lan-ip
 tests/helpers/testSites.ts:lan-ip
+tests/mail-chat.test.ts:email
+tests/mail-parse.test.ts:email
+tests/phone.test.ts:email
+tests/phone.test.ts:lan-ip
+tests/watch.test.ts:lan-ip

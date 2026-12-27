@@ -2,6 +2,7 @@ import type { Approval } from "@faraday/protocol";
 import { SHELL_TOOLS } from "@faraday/protocol";
 import type { BootstrapState } from "@faraday/protocol";
 import { apiPost } from "./api.ts";
+import { kindLabel, plainSummary, statusLine } from "./approvalWords.ts";
 import type { NotifyFn } from "./types.ts";
 import { Badge, Button, Icon, statusTone } from "./ui.tsx";
 
@@ -45,12 +46,12 @@ export function ApprovalCard({
           <Icon name={approval.action.ownerAct ? "key" : "shield"} size={16} />
         </span>
         <div className="fa-approval-title">
-          <strong>{approval.action.summary}</strong>
+          <strong>{plainSummary(approval.action.summary)}</strong>
           <div className="fa-approval-badges">
             <Badge tone={approval.action.ownerAct ? "gold" : statusTone(approval.status)}>
               {approval.action.ownerAct ? "owner act" : approval.status}
             </Badge>
-            <Badge tone="neutral">{approval.action.kind}</Badge>
+            <Badge tone="neutral">{kindLabel(approval.action.kind)}</Badge>
             {project && <Badge tone="info">Project: {project}</Badge>}
             {approval.action.reversible && <Badge tone="ok">reversible</Badge>}
             {approval.action.risk === "high" && <Badge tone="bad">high risk</Badge>}
@@ -58,7 +59,7 @@ export function ApprovalCard({
         </div>
       </div>
       {reason && <p className="fa-approval-reason">{reason}</p>}
-      {(!compact || approval.action.tool.startsWith("web_")) && approval.action.preview.body && (
+      {(!compact || approval.action.tool.startsWith("web_") || approval.action.effects.sendOrKeep) && approval.action.preview.body && (
         <pre className={`fa-preview fa-preview-${approval.action.preview.kind}${KEPT.has(approval.action.tool) ? " fa-preview-whole" : ""}`}>{approval.action.preview.body}</pre>
       )}
       {approval.action.ownerAct && (
@@ -67,7 +68,7 @@ export function ApprovalCard({
       {pending ? (
         <div className="fa-approval-actions">
           <Button variant="primary" size="sm" onClick={() => void decide("once")}>
-            Allow once
+            {approval.action.effects.sendOrKeep ? "Send it" : "Allow once"}
           </Button>
           {!approval.action.effects.onlyOnce && (
             <>
@@ -82,13 +83,13 @@ export function ApprovalCard({
             </>
           )}
           <Button variant="ghost" size="sm" onClick={() => void decide("deny")}>
-            Deny
+            {approval.action.effects.sendOrKeep ? "Keep it here" : "Deny"}
           </Button>
         </div>
       ) : (
         <div className="fa-approval-result">
           <span>
-            {approval.status === "approved" ? `Approved (${approval.decision ?? "once"})` : approval.status}
+            {approval.status === "approved" ? `Approved (${approval.decision ?? "once"})` : statusLine(approval.status)}
             {approval.decidedAt ? ` · ${new Date(approval.decidedAt * 1000).toLocaleTimeString()}` : ""}
           </span>
           {alternative && <span className="fa-muted">{alternative}</span>}

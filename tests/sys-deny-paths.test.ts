@@ -141,7 +141,7 @@ test("the MCP sandbox masks a denied path outside home and /tmp after its binds"
     mkdirSync(desktop);
     const work = join(root, "ws");
     mkdirSync(work);
-    const argv = mcpSandboxArgs({ workspaceRoot: work, home: "/nonexistent-home", file: "/bin/true", args: [], network: false, hiddenFiles: [], denyPaths: [desktop] });
+    const argv = mcpSandboxArgs({ workspaceRoot: work, home: "/nonexistent-home", file: "/bin/true", args: [root], network: false, hiddenFiles: [], denyPaths: [desktop] });
     const mask = indexOfSeq(argv, ["--tmpfs", desktop]);
     assert.ok(mask > indexOfSeq(argv, ["--bind", work, work]));
     assert.ok(mask < argv.indexOf("--"));

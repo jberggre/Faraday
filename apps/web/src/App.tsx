@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { keepInView } from "./keepInView.ts";
+import { keptPhrase, tabPreferences } from "./tabAccess.ts";
 import type { AccessMode, BootstrapState, SetupState } from "@faraday/protocol";
 import { FULL_ACCESS_PHRASE } from "@faraday/protocol";
 import { apiGet, apiPost, apiPut, subscribeEvents } from "./api.ts";
@@ -14,14 +15,11 @@ import { AutomatePage } from "./pages/AutomatePage.tsx";
 import { ConnectPage } from "./pages/ConnectPage.tsx";
 import { ControlPage } from "./pages/ControlPage.tsx";
 import { SetupWizard } from "./pages/SetupWizard.tsx";
-import { Orb, PresenceModal } from "./pages/Presence.tsx";
-import { NebulaMark } from "./NebulaMark.tsx";
+import { LogoMark } from "./LogoMark.tsx";
 import "./avatars.css";
-import { Companion, readAdvice, writeAdvice } from "./Tutor.tsx";
 import { CommandPalette } from "./CommandPalette.tsx";
 import type { PaletteHandlers } from "./CommandPalette.tsx";
 import type { PaletteNavItem } from "./palette.ts";
-import type { CompanionAdvice } from "./Tutor.tsx";
 import { PanelToggleButton } from "./panel/PanelToggleButton.tsx";
 
 const NAV: Array<{ id: Page; label: string; icon: string }> = [
@@ -54,7 +52,7 @@ interface Toast {
 }
 
 export default function App() {
-  const [state, setState] = useState<BootstrapState | null>(null);
+  const [loaded, setState] = useState<BootstrapState | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [page, setPage] = useState<Page>(() => {
     const hash = window.location.hash.toLowerCase();
@@ -62,7 +60,6 @@ export default function App() {
   });
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
-  const [presenceOpen, setPresenceOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [fullModalOpen, setFullModalOpen] = useState(false);
   const [fullInput, setFullInput] = useState("");
@@ -71,11 +68,9 @@ export default function App() {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
-  const [advice, setAdviceState] = useState<CompanionAdvice>(() => readAdvice());
-  const setAdvice = useCallback((next: CompanionAdvice) => {
-    setAdviceState(next);
-    writeAdvice(next);
-  }, []);
+
+  /** What this tab shows: the saved settings, with Full on top when this tab turned it on. */
+  const state = useMemo(() => loaded && { ...loaded, preferences: tabPreferences(loaded.preferences, fullPhrase) }, [loaded, fullPhrase]);
 
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedSessionId;
@@ -170,13 +165,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (state?.preferences.access !== "full") {
-      setFullPhrase(null);
-      window.sessionStorage.removeItem("faraday.fullPhrase");
-    }
-  }, [state?.preferences.access]);
-
-  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -215,6 +203,11 @@ export default function App() {
   const updatePreferences = useCallback(
     async (patch: Record<string, unknown>, confirmFull?: string) => {
       await apiPut("/preferences", { patch, confirmFull });
+      // Choosing another level, or another depth, ends Full in this tab.
+      if (!keptPhrase(patch)) {
+        setFullPhrase(null);
+        window.sessionStorage.removeItem("faraday.fullPhrase");
+      }
       await refresh();
     },
     [refresh],
@@ -264,10 +257,6 @@ export default function App() {
   const closePalette = useCallback(() => setPaletteOpen(false), []);
   const paletteHandlers: PaletteHandlers = {
     onNavigate: navigate,
-    onOpenLive: () => {
-      setPaletteOpen(false);
-      setPresenceOpen(true);
-    },
     onRefresh: () => {
       setPaletteOpen(false);
       void refresh().then(() => notify("State refreshed.", "ok"));
@@ -286,7 +275,7 @@ export default function App() {
       <div className="fa-boot">
         <div className="fa-boot-inner">
           <div className="fa-landing-mark">
-            <NebulaMark width={64} height={26} fontPx={6.5} mood="thinking" label="Faraday boot: waking the command center" className="fa-boot-nebula" />
+            <LogoMark width={64} height={26} fontPx={6.5} label="Faraday boot: waking the command center" className="fa-boot-nebula" />
           </div>
           <h1>Faraday 2</h1>
           {bootError ? (
@@ -305,24 +294,17 @@ export default function App() {
     );
   }
 
-  const activeRuns = state.runs.filter((r) => !["done", "failed", "cancelled"].includes(r.status));
+  const activeRuns = stopped ? [] : state.runs.filter((r) => !["done", "failed", "cancelled"].includes(r.status));
   const pendingApprovals = state.approvals.filter((a) => a.status === "pending");
-  const showingLiveAvatar = presenceOpen || page === "today" || (page === "work" && (!selectedSessionId || !sessionDetail));
 
   return (
     <div className="fa-app">
       <a className="fa-skip" href="#faraday-main">Skip to content</a>
       <aside className={`fa-sidebar ${sidebarOpen ? "is-open" : ""}`}>
         <div className="fa-brand">
-          <button
-            type="button"
-            className="fa-brand-mark fa-brand-mark-button"
-            onClick={() => setPresenceOpen(true)}
-            aria-label="Open the live presence window"
-            title="Open the live presence window"
-          >
-            <Orb status={state.live.status} reducedMotion={state.preferences.reducedMotion} label="Open the live presence window" />
-          </button>
+          <span className="fa-brand-mark fa-orb fa-orb-small">
+            <LogoMark width={18} height={7} fontPx={5} small label="Faraday" className="fa-orb-nebula" />
+          </span>
           <div className="fa-brand-text">
             <strong title="FARADAY">FARADAY</strong>
             <span title="Local Command Center">Local Command Center</span>
@@ -357,14 +339,6 @@ export default function App() {
           </button>
         </nav>
         <div className="fa-sidebar-foot">
-          <button type="button" className="fa-live-button" onClick={() => setPresenceOpen(true)}>
-            <span className="fa-live-orbit-mini" />
-            <span>
-              <strong>Nebula Live</strong>
-              <small>{activeRuns.length > 0 ? `${activeRuns.length} run(s) active` : "Presence layer"}</small>
-            </span>
-            <Icon name="chevron" size={15} />
-          </button>
           {!state.server.sandbox.proven && (
             <div className="fa-sidebar-meta">
               <Badge tone="warn">Sandbox not working</Badge>
@@ -429,7 +403,7 @@ export default function App() {
 
         <main className="fa-main" id="faraday-main">
           {page === "today" && (
-            <TodayPage state={state} refresh={refresh} notify={notify} openSession={openSession} navigate={navigate} openLive={() => setPresenceOpen(true)} openWizard={() => setWizardOpen(true)} />
+            <TodayPage state={state} refresh={refresh} notify={notify} openSession={openSession} navigate={navigate} openWizard={() => setWizardOpen(true)} />
           )}
           {page === "work" && (
             <WorkPage
@@ -442,6 +416,7 @@ export default function App() {
               openSession={openSession}
               trustPill={trustPill}
               fullPhrase={fullPhrase}
+              stopped={stopped}
               requestFullAccess={requestFullAccess}
               navigate={navigate}
             />
@@ -459,17 +434,12 @@ export default function App() {
               requestFullAccess={requestFullAccess}
               openWizard={() => setWizardOpen(true)}
               initialTab={pendingApprovals.length > 0 ? "safety" : "general"}
-              advice={advice}
-              setAdvice={setAdvice}
             />
           )}
         </main>
       </div>
 
       {wizardOpen && <SetupWizard onClose={() => setWizardOpen(false)} />}
-
-      {presenceOpen && <PresenceModal state={state} refresh={refresh} notify={notify} onClose={() => setPresenceOpen(false)} />}
-      {!showingLiveAvatar && <Companion state={state} page={page} advice={advice} />}
 
       {fullModalOpen && (
         <Modal title="Turn on Full access?" onClose={() => setFullModalOpen(false)}>

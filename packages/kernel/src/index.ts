@@ -24,6 +24,7 @@ export {
   ModelGateway,
   ModelUnavailableError,
   NO_MODEL_MESSAGE,
+  noModelMessage,
   OllamaAdapter,
   mainLocalAdapter,
   OpenAiCompatibleAdapter,
@@ -36,6 +37,8 @@ export {
 export { FREE_PROVIDERS, addProvider } from "./secrets/providerCatalog.ts";
 export { scrubSecrets, registerSecrets } from "./secretScrub.ts";
 export { SecretStore } from "./secrets/secretStore.ts";
+export { hasReadMail } from "./mail/tools.ts";
+export type { ConnectInput, MailStatus } from "./mail/account.ts";
 export { providerNeedsSignIn } from "./models.ts";
 export { exchangeOpenRouterCode, finishOpenRouterAuth, isLocalCallback, startOpenRouterAuth } from "./secrets/openrouterOauth.ts";
 export { openSecretKeys, saveProviderKey } from "./secrets/secretWiring.ts";
@@ -97,3 +100,5 @@ export { createMcpServer, MCP_TOOL_SPECS } from "./mcpServe.ts";
 export type { McpServeHandlers, McpServeOptions, McpServer, McpToolSpec } from "./mcpServe.ts";
 export { DEFAULT_THERMAL_THRESHOLDS, INITIAL_THERMAL_STATE, createThermalGuard, evaluateThermal } from "./thermalGuard.ts";
 export type { ThermalGuard, ThermalReader, ThermalReading, ThermalState, ThermalThresholds } from "./thermalGuard.ts";
+export { normalizeModelName } from "./thinking.ts";
+export { listProjectCommands, allowProjectCommand, saveProjectCommand } from "./slashCommands.ts";

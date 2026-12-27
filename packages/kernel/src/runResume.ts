@@ -9,6 +9,7 @@ import { INTERRUPTED_RUN_MESSAGE } from "./store.ts";
 import type { Store } from "./store.ts";
 import { stableJson } from "./serviceTypes.ts";
 import { isPersonalChat, staysLocal } from "./reachRun.ts";
+import { hasReadMail } from "./mail/tools.ts";
 import { isStepLimitError } from "./stepLimit.ts";
 import { isRepeatError, isStuckError } from "./backAndForth.ts";
 import { notesFor } from "./runNotes.ts";
@@ -32,6 +33,8 @@ export interface EarlierStep {
 export interface ResumePlan {
   /** True when an attempt it draws on came from a chat that stays on this computer. */
   personal: boolean;
+  /** True when an attempt it draws on came from a chat that had read mail or calendar entries. */
+  mail: boolean;
   fromRunIds: string[];
   /** Added to the request, so the model knows where the earlier attempt stopped. */
   note: string;
@@ -164,7 +167,8 @@ export function planResume(
     "Files may have been read before but their contents are not in this chat. Read again only what you need.",
   ].join("\n");
   const personal = attempts.some((attempt) => attempt.run.route === "private" || staysLocal(store, attempt.run.sessionId));
-  return { fromRunIds: attempts.map((attempt) => attempt.run.id), note, held, personal };
+  const mail = attempts.some((attempt) => hasReadMail(store, attempt.run.sessionId));
+  return { fromRunIds: attempts.map((attempt) => attempt.run.id), note, held, personal, mail };
 }
 
 /** Holds back a step the earlier attempt already took. Returns what to tell the model, or null to let the call run. */

@@ -49,7 +49,7 @@ test("a two-step task is planned, approved, run in order, recorded, limited and 
           if (ctx.plan.task.includes("limit") && ctx.step.kind === "build") {
             throw new Error(`${id} build failed: 429 Too Many Requests. Usage limit reached, try again in 2 hours.`);
           }
-          return `${ctx.step.id} result`;
+          return `${ctx.step.id} result\nVERDICT: DONE`;
         },
         local: async () => {
           throw new Error("the e2e plans never run locally");
