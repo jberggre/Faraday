@@ -114,7 +114,7 @@ test("an old fact that a newer one contradicts is left out", () => {
     ["My favourite colour is blue", "My favourite colour is green"],
     ["My printer is a Prusa MK3", "My printer is a Bambu A1"],
     ["I prefer npm for installs", "I prefer pnpm for installs"],
-    ["I live in Tucson", "I live in Phoenix"],
+    ["I live in Oslo", "I live in Lisbon"],
     ["I use Vim to edit", "I no longer use Vim"],
     ["The site runs on Netlify", "We switched from Netlify to Vercel"],
   ];
