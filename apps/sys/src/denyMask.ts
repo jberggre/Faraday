@@ -116,7 +116,14 @@ export function isSignInPath(real: string, home?: string): boolean {
 }
 
 export function dataDirDenyPaths(dataDir: string): string[] {
-  return DATA_DIR_DENY_NAMES.map((name) => join(dataDir, name));
+  // Half-written and damaged copies of the keys file hold keys too.
+  let copies: string[] = [];
+  try {
+    copies = readdirSync(dataDir).filter((name) => name.startsWith("secrets.json."));
+  } catch {
+    // not there yet
+  }
+  return [...DATA_DIR_DENY_NAMES, ...copies].map((name) => join(dataDir, name));
 }
 
 export function denyMaskArgs(paths: readonly string[], keep: (target: string) => boolean = () => true): string[] {

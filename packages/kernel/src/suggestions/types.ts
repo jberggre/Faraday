@@ -7,6 +7,7 @@ export const SOURCES = [
   { id: "history", label: "Your work with Faraday", reads: "Your requests, the last answers, failures and unanswered approvals" },
   { id: "dates", label: "Dates", reads: "Upcoming holidays" },
   { id: "documents", label: "Your files", reads: "Documents, notes, spreadsheets and PDFs, a few at a time and the newest first. Never photos, passwords, keys or browser logins" },
+  { id: "downloads", label: "Downloads folder", reads: "Names, sizes and dates of files at the top of Downloads, to find copies and old installers" },
   { id: "facts", label: "Saved facts", reads: "What you have confirmed, such as your printer" },
 ] as const;
 export type SourceId = (typeof SOURCES)[number]["id"];
@@ -24,8 +25,8 @@ export interface Observation {
   done?: Array<{ at: number; text: string }>;
 }
 
-/** How a draft is made. "none" means the idea is only proposed. */
-export type Maker = "none" | "files" | "code" | "design";
+/** How a draft is made. "none" means the idea is only proposed. The last four are only offered by fixed rules (ready.ts). */
+export type Maker = "none" | "files" | "code" | "design" | "message" | "reminder" | "tidy" | "list";
 
 export type SuggestionStatus = "proposed" | "drafting" | "ready" | "failed" | "snoozed" | "never" | "used" | "discarded" | "expired";
 

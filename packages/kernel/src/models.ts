@@ -1,6 +1,7 @@
 // Model gateway: one streaming-shaped interface for local, hosted and demo models.
 // The demo model is deterministic and is always labelled "Demo".
 
+import { noteModelFacts, profileFor } from "./modelProfile.ts";
 import { FastLocalAdapter, fastEngineFor, withOllama } from "./fastEngine.ts";
 import { THINKING_MAX_TOKENS, normalizeModelName, thinkingFor } from "./thinking.ts";
 import { assertMaySend, isLocalModel, noteOllamaModel } from "./reach.ts";
@@ -9,6 +10,8 @@ import type { FarConfig, LocalModelTestResult, OllamaModelInfo, RouteExplanation
 import { modelWindowFor } from "./context.ts";
 import type { SecretStore } from "./secrets/secretStore.ts";
 import { scrubSecrets } from "./secretScrub.ts";
+import { modelFetch } from "./longFetch.ts";
+import type { PostInit } from "./longFetch.ts";
 
 async function readErrorSnippet(res: Response, maxBytes = 1024): Promise<string> {
   const fallback = `HTTP ${res.status}`;
@@ -87,6 +90,8 @@ export interface ModelMessage {
 }
 
 export interface ModelRequest {
+  /** Left out, a local model runs at 0.1. */
+  temperature?: number;
   messages: ModelMessage[];
   tools: ModelToolSpec[];
   workspace: Workspace;
@@ -165,6 +170,13 @@ function lastToolResult(messages: ModelMessage[], toolName: string): string {
 
 /** Said instead of a canned Demo reply. The web page looks for the first sentence. */
 export const NO_MODEL_MESSAGE = "No AI model is ready to answer. Start Ollama and choose a model under Settings, then Models.";
+
+/** Why a message cannot be answered. A chat that must stay here, with a main model that runs elsewhere, is told so. */
+export function noModelMessage(models: Parameters<typeof mainLocalAdapter>[0], onlyHere: boolean): string {
+  const main = mainLocalAdapter(models);
+  if (!onlyHere || isLocalModel(main)) return NO_MODEL_MESSAGE;
+  return `Not sent: ${main.model} does not run on this computer, and this chat may only use a model that does. Pick one under Settings, then Models.`;
+}
 
 // Deterministic demo model: it uses the same tool contract and approval gate as
 // a real model. It is useful for first-run learning, tests and offline demos.
@@ -402,7 +414,11 @@ export async function listOllamaModels(baseUrl: string, timeoutMs = 2500): Promi
       remote_host?: string;
     }>;
   };
-  for (const model of data.models ?? []) if (typeof model.name === "string") noteOllamaModel(model.name, Boolean(model.remote_model || model.remote_host));
+  for (const model of data.models ?? []) {
+    if (typeof model.name !== "string") continue;
+    noteOllamaModel(model.name, Boolean(model.remote_model || model.remote_host));
+    noteModelFacts(model.name, { sizeBytes: model.size, contextLength: model.details?.context_length });
+  }
   return (data.models ?? [])
     .filter((model) => typeof model.name === "string" && model.name.length > 0)
     .map((model) => {
@@ -488,14 +504,14 @@ export function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSig
 
 // Retries a refused connection and HTTP 502/503 after 1 s and 3 s. Only response headers are checked,
 // so no streamed bytes exist yet when a retry happens. timeoutMs bounds all attempts together.
-async function fetchWithRetry(url: string, init: RequestInit, timeoutMs: number, signal?: AbortSignal): Promise<Response> {
+async function fetchWithRetry(url: string, init: PostInit, timeoutMs: number, signal?: AbortSignal): Promise<Response> {
   const deadline = Date.now() + timeoutMs;
   for (let attempt = 0; ; attempt++) {
     const delay = RETRY_DELAYS_MS[attempt];
     const canRetry = delay !== undefined && Date.now() + delay < deadline;
     let res: Response;
     try {
-      res = await fetch(url, { ...init, signal: requestSignal(Math.max(1, deadline - Date.now()), signal) });
+      res = await modelFetch(url, init, timeoutMs, requestSignal(Math.max(1, deadline - Date.now()), signal));
     } catch (error) {
       if (!canRetry || !connectionRefused(error)) throw error;
       await new Promise((resolvePromise) => setTimeout(resolvePromise, delay));
@@ -585,7 +601,7 @@ export class OllamaAdapter implements ModelAdapter {
         function: { name: tool.name, description: tool.description, parameters: tool.parameters },
       })),
       think,
-      options: { temperature: 0.1, num_ctx: this.contextWindow, ...(maxTokens ? { num_predict: maxTokens } : {}) },
+      options: { temperature: request.temperature ?? 0.1, num_ctx: this.contextWindow, ...(maxTokens ? { num_predict: maxTokens } : {}) },
     };
     const timeoutMs = request.timeoutMs ?? this.timeoutMs;
     const started = Date.now();
@@ -1022,7 +1038,7 @@ export class AnthropicAdapter implements ModelAdapter {
     }
     let res: Response;
     try {
-      res = await fetch(`${this.baseUrl}/messages`, {
+      res = await modelFetch(`${this.baseUrl}/messages`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -1030,8 +1046,7 @@ export class AnthropicAdapter implements ModelAdapter {
           "anthropic-version": "2023-06-01",
         },
         body: JSON.stringify(body),
-        signal: requestSignal(request.timeoutMs ?? 120_000, request.signal),
-      });
+      }, request.timeoutMs ?? 120_000, requestSignal(request.timeoutMs ?? 120_000, request.signal));
     } catch (error) {
       throw new ModelUnavailableError(`Anthropic request failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1095,7 +1110,7 @@ export interface ResolvedModel {
 export function mainLocalAdapter(models: FarConfig["models"]): OllamaAdapter | FastLocalAdapter {
   const ollama = new OllamaAdapter(models.ollamaUrl, models.localModel, {
     thinkFor: thinkingFor(models, models.localModel),
-    contextWindow: models.localContextWindow,
+    contextWindow: profileFor(models, models.localModel).contextWindow ?? models.localContextWindow,
     timeoutMs: models.localTimeoutMs,
   });
   const fast = fastEngineFor(models, models.localModel);
@@ -1125,7 +1140,7 @@ export class ModelGateway {
   private namedAdapter(model: string): OllamaAdapter {
     const models = this.deps.config.models;
     // The set window was chosen for the set model. Another one gets the size it was tested with.
-    return new OllamaAdapter(models.ollamaUrl, model, { thinkFor: thinkingFor(models, model), contextWindow: NAMED_WINDOW, timeoutMs: models.localTimeoutMs });
+    return new OllamaAdapter(models.ollamaUrl, model, { thinkFor: thinkingFor(models, model), contextWindow: profileFor(models, model).contextWindow ?? NAMED_WINDOW, timeoutMs: models.localTimeoutMs });
   }
 
   private async localAvailable(): Promise<boolean> {
@@ -1170,8 +1185,10 @@ export class ModelGateway {
       };
     }
     if (prefer && (privateMode || route === "private")) {
-      const named = this.namedAdapter(prefer);
+      let named = this.namedAdapter(prefer);
       if (isLocalModel(named) && (await named.available())) {
+        // Asking told what the model is, so its settings are read again.
+        named = this.namedAdapter(prefer);
         return {
           adapter: named,
           modelWindow: named.contextWindow,

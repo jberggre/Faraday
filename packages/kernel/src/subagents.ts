@@ -10,17 +10,21 @@ import type { AgentRole, RunMode, RunRecord, Workspace } from "@faraday/protocol
 import { clampText, newId, nowUnix } from "@faraday/protocol";
 import { agentsForJob, defaultAgents } from "./config.ts";
 import type { ConfigStore } from "./config.ts";
+import type { createRunControlApi } from "./runControl.ts";
+import { maySendLines, maySendTyped, noteKeeps } from "./askWords.ts";
+import { unclearLines } from "./helperCopy.ts";
+import { looseLines } from "./loosePasswords.ts";
 import { checkOutbound, policyOf } from "./fenceFloor.ts";
 import { takeGpuTurn } from "./gpuTurns.ts";
 import { createGuard, observeToolCall, LOOK_STOP_AT } from "./loopGuard.ts";
-import { capToolResult, compileContext, modelWindowFor } from "./context.ts";
+import { capToolResult, compileContext, estimateTokens, modelWindowFor, trimToBudget } from "./context.ts";
 import type { ModelAdapter, ModelMessage } from "./models.ts";
 import { detectHelpers } from "./passports.ts";
 import type { PassportStore } from "./passports.ts";
 import { getHelperAdapter, normalizeHelperTaskMode } from "./helperRegistry.ts";
 import type { HelperTaskMode } from "./helperRegistry.ts";
 import { shadowDelegation, shadowWiringFor } from "./ledger/shadow.ts";
-import { runHelperTask } from "./orchestrator.ts";
+import { runHelperTask, type HelperRunResult } from "./orchestrator.ts";
 import { bindCtx, READ_ONLY_TOOLS, stableJson } from "./serviceTypes.ts";
 import { staysLocal } from "./reachRun.ts";
 import type { Store } from "./store.ts";
@@ -29,6 +33,9 @@ import type { createConnectionsApi } from "./connections.ts";
 import type { createSessionsApi } from "./sessions.ts";
 import type { createToolCallsApi } from "./toolCalls.ts";
 import type { FaradayService } from "./service.ts";
+import { pickFacts } from "./factPick.ts";
+import { profileFor, type SpeedSwitch } from "./modelProfile.ts";
+import { createPace, trimLimits } from "./runPace.ts";
 
 export interface SubagentsContext {
   readonly store: Store;
@@ -47,6 +54,8 @@ export interface SubagentsContext {
   readonly sessions: ReturnType<typeof createSessionsApi>;
   /** Live read of the tool calls namespace, which is built after this context. */
   readonly toolCalls: ReturnType<typeof createToolCallsApi>;
+  /** Live read, for asking the owner before typed text is sent out. */
+  readonly runControl: ReturnType<typeof createRunControlApi>;
   /** Stays on the class. Passed as closures so the event sequence and audit log are unchanged. */
   audit: FaradayService["audit"];
   emitEvent: FaradayService["emitEvent"];
@@ -61,6 +70,8 @@ export async function runSubagent(
   adapter: ModelAdapter,
   prompt: string,
   roleInput: string,
+  /** True when the report may be passed on to an online helper, so nothing private may be read into it. */
+  leaves = false,
 ): Promise<string> {
   const role = roleInput === "review" || roleInput === "plan" ? roleInput : "explore";
   const typedPrompt = prompt.trim().slice(0, 4000);
@@ -69,7 +80,7 @@ export async function runSubagent(
   const agents = ctx.config.agents.length > 0 ? ctx.config.agents : defaultAgents();
   const job = role === "review" ? "review" : role === "plan" ? "plan" : "quick answer";
   const baseAgent = agentsForJob(agents, job)[0] ?? agents[0];
-  const readOnlyTools = ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "memory_search"];
+  const readOnlyTools = ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", ...(leaves ? [] : ["memory_search"])];
   const subAgent: AgentRole = {
     ...baseAgent,
     tools: readOnlyTools.filter((name) => ctx.tools.has(name)),
@@ -80,7 +91,7 @@ export async function runSubagent(
 
   if (!isLocalModel(adapter)) {
     if (workspace.private) throw new Error("Private workspaces cannot use outside helpers.");
-    const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: typedPrompt, privateProject: workspace.private });
+    const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: typedPrompt, privateProject: workspace.private, work: true });
     if (fence.blocked) {
       const receiptId = newId("fence");
       ctx.store.addFenceReceipt(receiptId, `subagent:${adapter.model}`, fence.findings, fence.reason);
@@ -91,6 +102,8 @@ export async function runSubagent(
       });
       throw new Error(`Privacy checks blocked sending the subagent prompt to ${adapter.model}: ${fence.reason} Record ${receiptId}.`);
     }
+    const kept = await maySendTyped(ctx.runControl, { policy: policyOf(ctx.config.config.privacy), text: ctx.store.getRun(runId)?.prompt ?? typedPrompt, to: [adapter.model], sessionId, runId, canAsk: true });
+    if (kept) throw new Error(`Privacy checks blocked sending the subagent prompt to ${adapter.model}: ${kept}`);
     cleanPrompt = fence.text;
   }
 
@@ -99,9 +112,17 @@ export async function runSubagent(
     .filter((tool): tool is ToolDefinition => Boolean(tool))
     .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
   const allowedSubTools = new Set(toolSpecs.map((tool) => tool.name));
-  const memories = ctx.store.listFacts(8).filter((fact) => isLocalModel(adapter) || (fact.privacy !== "private" && !checkOutbound(policyOf(ctx.config.config.privacy), { text: fact.text }).blocked));
+  // Online models get only facts that are not private and pass the privacy check.
+  const sendable = ctx.store.listFacts(2000).filter((fact) => leaves ? false : isLocalModel(adapter) || !checkOutbound(policyOf(ctx.config.config.privacy), { text: fact.text }).blocked);
+  const memories = pickFacts(sendable, cleanPrompt, { local: isLocalModel(adapter) });
   const ownRules = approvedOwnRules(workspace.path, join(ctx.config.dataDir, "project-rules.json"));
+  const models = ctx.config.config.models;
+  const profile = adapter.kind === "local" ? profileFor(models, adapter.model) : {};
+  const speed = (name: SpeedSwitch): boolean => profile.speed?.includes(name) === true;
+  const own = speed("helper-settings") ? profile : {};
+  const window = adapter.kind === "local" ? own.contextWindow ?? models.localContextWindow : modelWindowFor(adapter.model);
   const compiled = compileContext({
+    shortToolList: speed("tools-once") || own.prompt === "short",
     projectNotes: ownRules ? projectRulesBlock(ownRules) : undefined,
     workspace,
     agent: subAgent,
@@ -110,7 +131,7 @@ export async function runSubagent(
     memories,
     history: [],
     prompt: cleanPrompt,
-    modelWindow: adapter.kind === "local" ? ctx.config.config.models.localContextWindow : modelWindowFor(adapter.model),
+    modelWindow: window,
     compactionThreshold: ctx.config.config.harness.compactionThreshold,
   });
   const subCtx = ctx.toolCalls.toolContext(workspace, sessionId, runId, privateMode, () => adapter, false);
@@ -131,12 +152,21 @@ export async function runSubagent(
       break;
     }
     await takeGpuTurn(ctx, { sessionId, runId, adapter });
+    if (speed("subagent-trim")) {
+      const specTokens = estimateTokens(JSON.stringify(toolSpecs));
+      // The window the engine really has, whether or not the subagent is compiled to the model's own settings.
+      const limits = trimLimits(profile.contextWindow ?? window, adapter.model, createPace(adapter.model), speed("trim-less"));
+      const trimmed = trimToBudget(messages, limits.budget, specTokens, { targetTokens: limits.target, anchorIndex: compiled.messages.length - 1 });
+      messages.splice(0, messages.length, ...trimmed.messages);
+    }
     const response = await askWithFallback(adapter, {
       messages,
       tools: toolSpecs,
       workspace,
       mode: subMode,
       privateMode,
+      ...(own.temperature === undefined ? {} : { temperature: own.temperature }),
+      ...(own.replyTimeoutMs === undefined ? {} : { timeoutMs: own.replyTimeoutMs }),
     });
     tokensIn += response.tokensIn;
     tokensOut += response.tokensOut;
@@ -177,7 +207,9 @@ export async function runSubagent(
       let content = `${toolResult.ok ? toolResult.output : `TOOL FAILED: ${toolResult.output}`}${nudge ? `\n\n${nudge}` : ""}`;
       // The same check the main run makes. A subagent has no one to ask, so what it finds is left out.
       if (!isLocalModel(adapter)) {
-        const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: content });
+        const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: content, work: true });
+        // A note or document that was read keeps the sentence rule.
+        if (!fence.blocked && noteKeeps(policyOf(ctx.config.config.privacy), String(call.arguments.path ?? ""), content)) fence.blocked = true;
         content = fence.blocked ? `NOT SHOWN: privacy checks keep this result on this computer. ${fence.reason}` : fence.text;
       }
       messages.push({
@@ -257,6 +289,7 @@ export async function delegateToHelper(
   modeInput?: string,
   signal?: AbortSignal,
   timeoutMs?: number,
+  plan?: { merge?: boolean; onResult?: (result: HelperRunResult) => void; canAsk?: boolean; recipients?: string[]; onSend?: () => void },
 ): Promise<string> {
   // Every way to a helper comes through here: the model's tool, a plan step, the owner's hand-off.
   if (staysLocal(ctx.store, sessionId)) throw new Error('This chat has seen your own files or was used on "This computer only", so it is not handed to an outside helper.');
@@ -285,7 +318,7 @@ export async function delegateToHelper(
   if (!adapter) throw new Error(`Unknown helper adapter: ${helperId}`);
   if (adapter.blockedReason) throw new Error(`${helper.name} is blocked: ${adapter.blockedReason}`);
   if (workspace.private) throw new Error("Private workspaces cannot use outside helpers.");
-  const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: prompt, privateProject: workspace.private });
+  const fence = checkOutbound(policyOf(ctx.config.config.privacy), { text: prompt, privateProject: workspace.private, work: true });
   if (fence.blocked) {
     const receiptId = newId("fence");
     ctx.store.addFenceReceipt(receiptId, `helper:${helperId}`, fence.findings, fence.reason);
@@ -297,16 +330,33 @@ export async function delegateToHelper(
       `Helper ${helper.name} is not proved for an external run on this machine (${helper.reviewProof.status}). Prove its review state first with: faraday fleet prove ${helper.id}`,
     );
   }
+  const policy = policyOf(ctx.config.config.privacy);
+  // Every helper of the plan is named on the card, since one answer lets each of them have the text.
+  const asking = { policy, to: plan?.recipients?.length ? plan.recipients : [helper.name], sessionId, runId, canAsk: plan?.canAsk !== false };
+  let kept = await maySendTyped(ctx.runControl, { ...asking, text: ctx.store.getRun(runId)?.prompt ?? prompt });
+  // Loosely written passwords: in what is being handed over, and in the files a copy would otherwise leave out.
+  const said = policy.checks ? looseLines(prompt).map((line) => ({ at: "the text", text: line.text, word: line.word })) : [];
+  const files = kept ? [] : unclearLines(workspace.path, policy);
+  const send = !kept && (await maySendLines(ctx.runControl, { ...asking, lines: [...said, ...files] }));
+  if (!kept && said.length > 0 && !send) kept = `A line may hold a password after "${said[0]!.word}", and it was not said to send it.`;
+  if (kept) {
+    ctx.audit("helper.blocked", `Not sent to ${helper.name}: ${kept}`, { sessionId, runId, data: { helperId } });
+    throw new Error(`Privacy checks blocked this delegation: ${kept}`);
+  }
   const mode: HelperTaskMode = normalizeHelperTaskMode(modeInput);
+  plan?.onSend?.();
   const result = await runHelperTask(adapter, {
     prompt: fence.text,
     mode,
     workspacePath: workspace.path,
-    policy: policyOf(ctx.config.config.privacy),
+    policy,
     dataDir: ctx.config.dataDir,
+    ...(send ? { send: new Set(files.map((file) => file.path)) } : {}),
     ...(signal !== undefined ? { signal } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(plan?.merge ? { merge: true } : {}),
   });
+  plan?.onResult?.(result);
   for (const change of result.appliedChanges) {
     ctx.store.addCheckpoint({
       id: newId("ckpt"),
@@ -408,7 +458,7 @@ export async function delegateToHelper(
 }
 
 /** `sessionId` keeps the helper's work in that chat. `onStart` gets the new run's id and gives back what stops it. */
-export async function delegateDirect(ctx: SubagentsContext, input: { workspaceId: string; helperId: string; prompt: string; mode?: string; sessionId?: string; timeoutMs?: number; onStart?: (runId: string) => AbortSignal | undefined }): Promise<{ runId: string; sessionId: string; result: string; helperId: string; mode: string }> {
+export async function delegateDirect(ctx: SubagentsContext, input: { workspaceId: string; helperId: string; prompt: string; mode?: string; sessionId?: string; timeoutMs?: number; onStart?: (runId: string) => AbortSignal | undefined; canAsk?: boolean }): Promise<{ runId: string; sessionId: string; result: string; helperId: string; mode: string }> {
   const workspace = ctx.store.getWorkspace(input.workspaceId);
   if (!workspace) throw new Error("Workspace not found.");
   const helper = ctx.connections.listHelpers().find((h) => h.id === input.helperId);
@@ -433,7 +483,7 @@ export async function delegateDirect(ctx: SubagentsContext, input: { workspaceId
   ctx.emitEvent(session.id, runId, "turn.started", { prompt: input.prompt, mode: runMode, route: "auto" });
   const signal = input.onStart?.(runId);
   try {
-    const result = await delegateToHelper(ctx, helper.id, input.prompt, workspace, session.id, runId, mode, signal, input.timeoutMs);
+    const result = await delegateToHelper(ctx, helper.id, input.prompt, workspace, session.id, runId, mode, signal, input.timeoutMs, { canAsk: input.canAsk === true });
     ctx.store.updateRun(runId, { status: "done", finishedAt: nowUnix() });
     ctx.store.updateSession(session.id, { lastMessage: result.slice(0, 160), bumpTurn: true });
     ctx.emitEvent(session.id, runId, "turn.finished", { status: "done", text: result, model: run.model, steps: 1, costUsd: 0 });

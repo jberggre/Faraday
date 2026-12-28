@@ -154,12 +154,11 @@ async function main() {
     await page.locator(".fa-crumb").filter({ hasText: "Today" }).waitFor({ timeout: 10_000 });
     await page.getByText("Brief", { exact: false }).first().waitFor({ timeout: 10_000 });
     await page.locator(".fa-nebula").first().waitFor({ timeout: 10_000 });
-    steps.push("Today screen loaded with the shared Nebula mark");
+    steps.push("Today screen loaded with the still logo");
 
     // 2. Work: Demo run, approvals, check, revert
     await nav("Work");
     await page.getByRole("heading", { name: /What can I help with/i }).waitFor({ timeout: 10_000 });
-    await page.locator(".fa-landing-nebula").waitFor({ timeout: 10_000 });
     await page.locator(".fa-ws-chip").filter({ hasText: "Smoke copy" }).click();
     await page.getByLabel("Mode", { exact: true }).selectOption("build");
     await page.getByRole("textbox", { name: "Message Faraday" }).fill("Fix the failing test in this project.");
@@ -187,6 +186,7 @@ async function main() {
 
     const revertButton = page.getByRole("button", { name: /Revert run/i }).first();
     await revertButton.waitFor({ state: "visible", timeout: 10_000 });
+    page.once("dialog", (dialog) => void dialog.accept()); // Revert asks first.
     await revertButton.click();
     await waitFor(async () => (await readFile(join(workspaceDir, "src", "calc.mjs"), "utf8")).includes("return a - b;"), 10_000, "revert to restore src/calc.mjs");
     steps.push("Work revert restored the file");

@@ -15,6 +15,7 @@ import { runHelperTask } from "./orchestrator.ts";
 import type { HelperChange } from "./orchestrator.ts";
 import { hasSymlinkComponent } from "./orchestrator.ts";
 import { isProtectedWrite } from "./policy.ts";
+import { nobodyToAsk, screenPerson } from "./askWords.ts";
 import { type FencePolicy, checkOutbound, policyOf } from "./fenceFloor.ts";
 import { copyWorkspaceFiltered } from "./helperCopy.ts";
 import { isNotUtf8 } from "./utf8File.ts";
@@ -105,7 +106,9 @@ export class LaneManager {
     if (workspace.private) throw new Error("Private workspaces cannot use outside helpers.");
     if (this.deps.autonomyState().stopped) throw new Error("STOP switch is on. Resume autonomous work before starting a helper lane.");
     const policy = policyOf(this.deps.config.config.privacy);
-    const outbound = checkOutbound(policy, { text: typedPrompt, privateProject: workspace.private });
+    const typed = screenPerson(policy, typedPrompt);
+    if (typed.kind !== "send") throw new Error(`Privacy checks blocked this: ${typed.kind === "block" ? typed.reason : nobodyToAsk(typed.word)}`);
+    const outbound = checkOutbound(policy, { text: typedPrompt, privateProject: workspace.private, work: true });
     if (outbound.blocked) throw new Error(`Privacy checks blocked this lane prompt: ${outbound.reason}`);
     const prompt = outbound.text;
     const helper = this.deps.listHelpers().find((h) => h.id === input.helperId);

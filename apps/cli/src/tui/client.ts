@@ -1,6 +1,8 @@
 // Console backend: talks to the local daemon over HTTP/SSE when the launcher
 // provides one, or to an in-process FaradayService for direct CLI runs.
 
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { FULL_ACCESS_PHRASE, resolveRunDefaults } from "@faraday/protocol";
 import type {
   AccessMode,
@@ -46,7 +48,9 @@ export interface ConsoleBackend {
   decideApproval(id: string, decision: ApprovalDecision): Promise<void>;
   answerQuestion(id: string, answer: string): Promise<void>;
   cancelRun(runId: string): Promise<void>;
-  subscribe(onEvent: (event: FaradayEvent) => void): () => void;
+  /** Hands a running job a further message, read before its next step. */
+  addToRun(runId: string, text: string): Promise<void>;
+  subscribe(onEvent: (event: FaradayEvent) => void, onLink?: (connected: boolean) => void): () => void;
   close(): Promise<void>;
 }
 
@@ -106,7 +110,11 @@ export class HttpBackend implements ConsoleBackend {
     await this.request(`/runs/${runId}/cancel`, { method: "POST", body: "{}" });
   }
 
-  subscribe(onEvent: (event: FaradayEvent) => void): () => void {
+  async addToRun(runId: string, text: string): Promise<void> {
+    await this.request(`/runs/${runId}/add`, { method: "POST", body: JSON.stringify({ text }) });
+  }
+
+  subscribe(onEvent: (event: FaradayEvent) => void, onLink?: (connected: boolean) => void): () => void {
     let closed = false;
     let controller = new AbortController();
     let reconnect: NodeJS.Timeout | null = null;
@@ -119,6 +127,7 @@ export class HttpBackend implements ConsoleBackend {
           signal: controller.signal,
         });
         if (!res.ok || !res.body) throw new Error("stream unavailable");
+        onLink?.(true);
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -144,6 +153,7 @@ export class HttpBackend implements ConsoleBackend {
       } catch {
         // reconnect below
       }
+      if (!closed) onLink?.(false);
       if (!closed) reconnect = setTimeout(() => void connect(), 1200);
     };
     void connect();
@@ -224,6 +234,10 @@ export class ServiceBackend implements ConsoleBackend {
     this.service.runControl.cancelRun(runId);
   }
 
+  async addToRun(runId: string, text: string): Promise<void> {
+    this.service.runControl.addToRun(runId, text);
+  }
+
   subscribe(onEvent: (event: FaradayEvent) => void): () => void {
     return this.service.subscribe(onEvent);
   }
@@ -231,6 +245,11 @@ export class ServiceBackend implements ConsoleBackend {
   async close(): Promise<void> {
     this.service.close();
   }
+}
+
+/** A folder as typed, made absolute here: the running Faraday would read "." as its own program folder. */
+export function folderPath(typed: string): string {
+  return resolve(typed === "~" || typed.startsWith("~/") ? homedir() + typed.slice(1) : typed);
 }
 
 export async function createBackend(): Promise<ConsoleBackend> {

@@ -5,7 +5,7 @@
 //   faraday <command>  delegate to the CLI
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -17,6 +17,7 @@ import { addMenuEntry, offerMenuEntry, removeMenuEntry } from "../scripts/menu-e
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const argv = process.argv.slice(2);
 const nodeArgs = ["--disable-warning=ExperimentalWarning"];
+const CONSOLE_FLAGS = ["workspace", "mode", "route", "access", "resume", "no-tui", "port"];
 
 function dataDir() {
   if (process.env.FARADAY_HOME) return resolve(process.env.FARADAY_HOME);
@@ -99,6 +100,29 @@ async function runningInfo(dir) {
   return control;
 }
 
+/** The daemon of this data folder, found among the processes (Linux). For when control.json cannot say. */
+function daemonPid(dir) {
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        if (!readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").some((arg) => arg.endsWith("apps/daemon/src/main.ts"))) continue;
+        if (readFileSync(`/proc/${entry}/environ`, "utf8").split("\0").includes(`FARADAY_HOME=${dir}`)) return Number(entry);
+      } catch {
+        // Ended meanwhile, or another account's.
+      }
+    }
+  } catch {
+    // No /proc on this system.
+  }
+  return null;
+}
+
+/** True when the control file is there but cannot be read, as after a half write. */
+function damagedControl(dir) {
+  return existsSync(join(dir, "control.json")) && !readJson(join(dir, "control.json"))?.pid;
+}
+
 function portFree(port, host) {
   return new Promise((resolvePromise) => {
     const probe = createServer();
@@ -137,13 +161,15 @@ async function statusCommand(dir) {
     console.log(`Data folder: ${info.dataDir ?? dir}`);
     return 0;
   }
-  console.log("Faraday 2 is not running.");
+  const pid = damagedControl(dir) ? daemonPid(dir) : null;
+  console.log(pid ? `Faraday 2 is running (pid ${pid}), but its control file is damaged. Run "faraday stop", then start it again.` : "Faraday 2 is not running.");
   console.log(`Data folder: ${dir}`);
   return 1;
 }
 
 async function stopCommand(dir) {
-  const control = readJson(join(dir, "control.json"));
+  const found = damagedControl(dir) ? daemonPid(dir) : null;
+  const control = found ? { pid: found } : readJson(join(dir, "control.json"));
   if (!control?.pid || !isAlive(control.pid)) {
     if (existsSync(join(dir, "control.json"))) rmSync(join(dir, "control.json"), { force: true });
     console.log("Faraday 2 is not running.");
@@ -158,7 +184,7 @@ async function stopCommand(dir) {
   process.kill(control.pid, "SIGTERM");
   let gone = await ended(control.pid, 4500);
   // The daemon removes control.json as its last step, after its data is saved. Until then it gets longer.
-  if (!gone && readJson(join(dir, "control.json"))?.pid === control.pid) gone = await ended(control.pid, 10_000);
+  if (!gone && (damagedControl(dir) || readJson(join(dir, "control.json"))?.pid === control.pid)) gone = await ended(control.pid, 10_000);
   let forced = false;
   // Force only the very process that was asked to stop, checked again now.
   if (!gone && born !== null && startedAt(control.pid) === born && looksLikeFaraday(control.pid)) {
@@ -214,9 +240,14 @@ async function ensureDaemon(dir, options) {
     port = found;
   }
 
-  mkdirSync(dir, { recursive: true });
   const logPath = join(dir, "daemon.log");
-  const logFd = openSync(logPath, "a");
+  let logFd;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    logFd = openSync(logPath, "a", 0o600);
+  } catch (error) {
+    return { ok: false, error: `Faraday cannot write to ${dir} (${error.code ?? error.message}). Check the folder's permissions.` };
+  }
   const child = spawn(process.execPath, [...nodeArgs, join(root, "apps/daemon/src/main.ts")], {
     cwd: root,
     env: {
@@ -336,11 +367,27 @@ function runCli(cliArgs, extraEnv = {}) {
   return typeof result.status === "number" ? result.status : 1;
 }
 
+/** The --port of a command line, undefined when there is none, null when it is not a port. */
+function portFlag(args) {
+  let port;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== "--port" && !args[i].startsWith("--port=")) continue;
+    port = Number(args[i] === "--port" ? args[++i] : args[i].slice(7));
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  }
+  return port;
+}
+
+function badPort() {
+  console.error("--port needs a number from 1 to 65535.");
+  process.exitCode = 2;
+}
+
 async function main() {
   const dir = dataDir();
   const first = argv[0];
   if (first === "--version" || first === "version") {
-    console.log("faraday 2.0.0-beta.1");
+    console.log(`faraday ${readJson(join(root, "package.json"))?.version ?? "?"}`);
     return;
   }
   if (first === "--help" || first === "-h" || first === "help") {
@@ -359,6 +406,12 @@ async function main() {
     process.exitCode = await openCommand(dir, argv.includes("--no-open") || process.env.FARADAY_NO_OPEN === "1");
     return;
   }
+  if (first === "update") {
+    // Loaded here only: it brings in SQLite, whose startup warning would otherwise show on every command.
+    const { updateCommand } = await import("../scripts/update/command.mjs");
+    process.exitCode = await updateCommand(argv.slice(1), { root, dataDir: dir });
+    return;
+  }
   if (first === "autostart") {
     process.exitCode = autostartCommand(argv[1]);
     return;
@@ -374,15 +427,9 @@ async function main() {
       process.exitCode = runCli(["--help"]);
       return;
     }
-    const options = { noOpen: rest.includes("--no-open") || process.env.FARADAY_NO_OPEN === "1", port: undefined, quiet: false, needWeb: true };
-    for (let i = 0; i < rest.length; i++) {
-      if (rest[i] === "--port") {
-        options.port = Number(rest[i + 1]);
-        i++;
-      } else if (rest[i].startsWith("--port=")) {
-        options.port = Number(rest[i].slice(7));
-      }
-    }
+    const port = portFlag(rest);
+    if (port === null) return badPort();
+    const options = { noOpen: rest.includes("--no-open") || process.env.FARADAY_NO_OPEN === "1", port, quiet: false, needWeb: true };
     process.exitCode = await startCommand(dir, options);
     if (process.exitCode === 0) {
       const terminal = { interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY), ask: question, dataDir: dir, root };
@@ -391,18 +438,24 @@ async function main() {
     }
     return;
   }
+  // Asking for help needs no daemon.
+  if (argv.includes("--help") || argv.includes("-h")) {
+    process.exitCode = runCli(["--help"]);
+    return;
+  }
   // No arguments or CLI flags: open the CLI console. Start/reuse the daemon
   // quietly so the CLI and the web app share one store, but do not open a browser.
   const cliArgs = argv;
-  const options = { noOpen: true, port: undefined, quiet: true, needWeb: false };
-  for (let i = 0; i < cliArgs.length; i++) {
-    if (cliArgs[i] === "--port") {
-      options.port = Number(cliArgs[i + 1]);
-      i++;
-    } else if (cliArgs[i].startsWith("--port=")) {
-      options.port = Number(cliArgs[i].slice(7));
-    }
+  const port = portFlag(cliArgs);
+  if (port === null) return badPort();
+  // A mistyped option is answered before anything starts.
+  const unknown = cliArgs[0]?.startsWith("-") ? cliArgs.find((arg) => arg.startsWith("--") && !CONSOLE_FLAGS.includes(arg.slice(2).split("=")[0])) : undefined;
+  if (unknown) {
+    console.error(`Unknown option ${unknown}. See: faraday --help`);
+    process.exitCode = 2;
+    return;
   }
+  const options = { noOpen: true, port, quiet: true, needWeb: false };
   const daemon = await ensureDaemon(dir, options);
   if (!daemon.ok) {
     console.error(daemon.error);

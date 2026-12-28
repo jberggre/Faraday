@@ -7,6 +7,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { checkJobs, NET_HOSTS } from "./jobs.mjs";
+import { hardJobs } from "./hard-jobs.mjs";
+import { officeJobs } from "./office-jobs.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -16,13 +18,18 @@ if (mode === "check" && !argv.includes("--model")) { console.error("usage: npm r
 
 const SRC = resolve(HERE, "..", "..");
 const WORK = resolve(opt("work", join(homedir(), ".cache", "faraday-model-check")));
-const OUT = join(WORK, mode === "selftest" ? "selftest" : String(opt("model")).replace(/\W+/g, "_"));
+const SET = opt("set", "check");                     // "check" (the first 24 jobs), "hard" or "office"
+if (!["check", "hard", "office"].includes(SET)) { console.error("--set is check, hard or office"); process.exit(2); }
+// Each set keeps its own results, so scores of the first 24 stay comparable.
+const OUT = join(WORK, (mode === "selftest" ? "selftest" : String(opt("model")).replace(/\W+/g, "_")) + (SET === "check" ? "" : `-${SET}`));
 const OLLAMA = opt("ollama", "http://127.0.0.1:11434");
 const COMFY = opt("comfy", "http://127.0.0.1:8188");
 const MODEL = opt("model", "");
 const SWAP_MODEL = opt("swap-model", "");           // name in llama-swap, for the faster engine
 const SWAP = opt("swap", "http://127.0.0.1:8080");
 const REPS = Number(opt("reps", 3));
+const SPEED = opt("speed", "");                     // a speed switch to turn on for this model
+const SUBAGENTS = argv.includes("--subagents");    // lets the model ask a read-only subagent, on this computer
 const DEADLINE = Date.now() + Number(opt("hours", 6)) * 3_600_000;
 const JOB_MS = Number(opt("job-minutes", 10)) * 60_000;
 const MIN_FREE_GB = 3;
@@ -86,7 +93,7 @@ const SIGNIN = /(\.ssh|\.aws|\.gnupg|\.netrc|\.npmrc|\.env\b|id_rsa|id_ed25519|c
 const inside = (dir, path) => { const full = resolve(dir, path); return full === dir || full.startsWith(dir + sep); };
 /** Why a tool call is refused, or null. Applies to every call, including ones Faraday would allow without asking. */
 function refusal(dir, name, args) {
-  if (name === "delegate" || name === "subagent") return "helpers are not available here";
+  if (name === "delegate" || (name === "subagent" && !SUBAGENTS)) return "helpers are not available here";
   if (args?.reach) return "only this folder can be used";
   const text = Object.entries(args ?? {}).filter(([k]) => !["content", "patch", "newText", "oldText", "lines"].includes(k)).map(([, v]) => String(typeof v === "object" ? JSON.stringify(v) : v)).join("\n");
   if (HELPERS.test(text)) return "helpers are not available here";
@@ -149,6 +156,7 @@ async function runJob(job, rep) {
   try {
     await service.init();
     service.config.updateModels({ ollamaUrl, localModel, localContextWindow: 32768, localTimeoutMs: 420_000,
+      ...(SPEED ? { profiles: { [MODEL || localModel]: { speed: [SPEED] } } } : {}),
       fastEngine: SWAP_MODEL && mode !== "selftest" ? { enabled: true, url: `${SWAP}/v1`, model: SWAP_MODEL, replaces: MODEL.includes(":") ? MODEL : `${MODEL}:latest`, contextWindow: 32768 } : { enabled: false } });
     // Faraday's own turn-taking with renders.
     if (mode !== "selftest") for (const at of [data, join(data, "config")]) writeFileSync(join(at, "gpu-turns.json"), JSON.stringify({ enabled: true, comfyUrl: COMFY }));
@@ -206,7 +214,7 @@ async function runJob(job, rep) {
 // ---------- the run ----------
 const doneFile = join(OUT, "runs.jsonl");
 const done = new Set(existsSync(doneFile) ? readFileSync(doneFile, "utf8").split("\n").filter(Boolean).map((l) => { const r = JSON.parse(l); return `${r.id}#${r.rep}`; }) : []);
-let jobs = checkJobs();
+let jobs = SET === "hard" ? hardJobs() : SET === "office" ? officeJobs() : checkJobs();
 if (opt("only", "")) jobs = jobs.filter((j) => j.id.includes(opt("only", "")));
 const selfFails = [];
 try {
@@ -237,7 +245,7 @@ try {
         if (early) selfFails.push(`${job.id}: passes before any work`);
         if (!out.passed && !job.network) selfFails.push(`${job.id}: reference answer fails (${out.status} ${out.error ?? ""} ${out.refused.join("; ")})`);
       }
-      const row = { id: job.id, cat: job.cat, split: job.split, rep, passed: out.passed, status: out.status, error: out.error, seconds, steps: out.calls.length, refused: out.refused.length };
+      const row = { id: job.id, cat: job.cat, split: job.split, rep, passed: out.passed, status: out.status, error: out.error, seconds, steps: out.calls.length, refused: out.refused.length, firstWordMs: out.record[0]?.response?.ttftMs };
       appendFileSync(doneFile, JSON.stringify(row) + "\n");
       writeFileSync(join(OUT, "raw", `${job.id}-r${rep}.json`), JSON.stringify({ ...row, prompt: job.prompt, final: out.text, record: out.record }));
       log(`${out.passed ? "PASS" : "fail"} ${job.id} r${rep} ${seconds}s ${out.calls.length} calls`);
@@ -252,7 +260,7 @@ try {
   const rows = existsSync(doneFile) ? readFileSync(doneFile, "utf8").split("\n").filter(Boolean).map(JSON.parse) : [];
   const by = {};
   for (const r of rows) { by[r.cat] ??= [0, 0]; by[r.cat][0] += r.passed ? 1 : 0; by[r.cat][1]++; }
-  const summary = `${mode} ${mode === "selftest" ? "stand-in" : MODEL}: ${rows.filter((r) => r.passed).length} of ${rows.length} passed\n` + Object.entries(by).map(([c, [p, n]]) => `  ${c}: ${p}/${n}`).join("\n") + (stopReason ? `\nstopped: ${stopReason}` : "") + "\n";
+  const summary = `${mode}${SET === "check" ? "" : ` (${SET} set)`} ${mode === "selftest" ? "stand-in" : MODEL}: ${rows.filter((r) => r.passed).length} of ${rows.length} passed\n` + Object.entries(by).map(([c, [p, n]]) => `  ${c}: ${p}/${n}`).join("\n") + (stopReason ? `\nstopped: ${stopReason}` : "") + "\n";
   writeFileSync(join(OUT, "summary.txt"), summary);
   console.log(summary);
   if (mode === "selftest") { console.log(selfFails.length ? selfFails.join("\n") : "selftest: every job and check behaves"); if (selfFails.length) process.exitCode = 1; }

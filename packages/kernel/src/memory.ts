@@ -8,6 +8,8 @@ import { policyOf, screenStoredText } from "./fenceFloor.ts";
 import type { ConfigStore } from "./config.ts";
 import { hideSecrets } from "./reach.ts";
 import type { Store } from "./store.ts";
+import { currentFacts } from "./factPick.ts";
+import { rankFacts } from "./remember.ts";
 
 export interface LearningProposal {
   id: string;
@@ -83,7 +85,9 @@ export class MemoryService {
 
   /** `local` is false when a model that runs online asks: it does not get facts marked private. */
   searchText(query: string, local = true): string {
-    const facts = this.search(query).filter((fact) => local || fact.privacy !== "private");
+    // Replaced facts are dropped before privacy, so that a stale public one cannot stand in for a newer local one.
+    const current = currentFacts(this.store.listFacts(2000));
+    const facts = rankFacts(current, query.trim()).filter((fact) => local || fact.privacy !== "private");
     if (facts.length === 0) return "No matching memory.";
     return facts
       .map((fact) => `- [${fact.scope}] ${fact.text} (source: ${fact.source}, confidence: ${fact.confidence})`)

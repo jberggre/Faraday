@@ -26,7 +26,7 @@ export interface ReachState {
   /** Exact places and commands the owner said yes to in this run. */
   approved: Set<string>;
   /** Counts what was read outside the project, so the output can be marked. */
-  personal: { reads: number; note(): void };
+  personal: { reads: number; note(said?: string): void };
 }
 
 export const strictReach = (): ReachState => ({
@@ -65,6 +65,9 @@ export function isPersonalChat(store: Store, sessionId: string): boolean {
 export const staysLocal = (store: Store, sessionId: string): boolean =>
   isPersonalChat(store, sessionId) || store.listSessionRuns(sessionId).some((run) => run.route === "private");
 
+/** Runs started from a paired phone. Their tools get the project folder only: anything else is asked about at the computer. */
+export const projectOnlyRuns = new Set<string>();
+
 export function createReachState(
   parts: { store: Store; config: ConfigStore; emitEvent: (sessionId: string, runId: string | undefined, type: "note", data: Record<string, unknown>) => unknown },
   workspace: Workspace,
@@ -74,15 +77,18 @@ export function createReachState(
 ): ReachState {
   let noted = false;
   return {
-    current: () => runReach(parts, workspace, isLocal()),
+    current: () => {
+      const reach = runReach(parts, workspace, isLocal());
+      return projectOnlyRuns.has(runId) ? { ...reach, read: "project", photos: false, folders: [] } : reach;
+    },
     approved: new Set(),
     personal: {
       reads: 0,
-      note() {
+      note(said = "Faraday looked at your own files, outside this project. From here on this chat stays with the models on your computer.") {
         this.reads += 1;
         if (noted) return;
         noted = true;
-        if (!isPersonalChat(parts.store, sessionId)) parts.emitEvent(sessionId, runId, "note", { kind: PERSONAL_NOTE, text: "Faraday looked at your own files, outside this project. From here on this chat stays with the models on your computer." });
+        if (!isPersonalChat(parts.store, sessionId)) parts.emitEvent(sessionId, runId, "note", { kind: PERSONAL_NOTE, text: said });
       },
     },
   };
@@ -122,7 +128,10 @@ function judgePlace(root: string, raw: string, use: Use, reach: RunReach): Judge
   if (isConfined(root)) return done(deny("draft_folder", DRAFT_ONLY));
   const added = readableFolders(root, reach).some((folder) => within(real, folder));
   const place = placeVerdict(real, { photos: reach.photos || added });
-  if (place === "secret" || (use === "write" && isProtectedWrite(real))) return done(deny(use === "read" ? "protected_read" : "protected_write", `Faraday will not ${use === "read" ? "read" : "change"} a protected secret path: ${real}`, "Ask the owner to provide only the needed, non-secret value."));
+  const code = use === "read" ? "protected_read" : "protected_write";
+  const verb = use === "read" ? "read" : "change";
+  if (place === "secret") return done(deny(code, `Faraday will not ${verb} this: it is where sign-ins, keys or another account's files are kept: ${real}`, "Ask the owner to provide only the needed, non-secret value."));
+  if (use === "write" && isProtectedWrite(real)) return done(deny(code, `Faraday will not change a protected path: ${real}`, "Ask the owner to change that file."));
   if (place === "photo") return done(deny("photos_off", `${real} is among the owner's photos, which Faraday leaves alone until the owner asks for help with them.`));
   if (place === "outside") return done(deny("outside_project", `${real} is outside this project, in a system folder that is not read or changed.`));
   if (added && use === "read") return done(allow(false));

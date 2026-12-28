@@ -1,5 +1,5 @@
 // Desktop notices for an owner whose page is closed: a waiting approval or question, a finished or failed job, a due
-// reminder, a new suggestion or draft. The words are fixed here. Nothing from a chat, a file or a title ever goes into a notice.
+// reminder, a watch that saw something, a new suggestion or draft. The words are fixed here. Nothing from a chat, a file or a title ever goes into a notice.
 import { spawn } from "node:child_process";
 import type { FaradayService } from "@faraday/kernel";
 import type { FaradayEvent } from "@faraday/protocol";
@@ -10,6 +10,8 @@ export const NOTICES = {
   done: "A job is finished.",
   failed: "A job did not finish.",
   reminder: "A reminder is due. Open Faraday to read it.",
+  watch: "A watch saw a change. Open Faraday to read it.",
+  watchStopped: "A watch was stopped. Open Faraday to see why.",
   suggestion: "Faraday has a new suggestion on the Today page.",
   draft: "A draft is ready on the Today page.",
 } as const;
@@ -19,6 +21,8 @@ export type Notice = keyof typeof NOTICES;
 export interface NoticeOptions {
   /** Test seam. The default calls notify-send. */
   send?: (text: string) => void;
+  /** Wakes a paired phone when something waits for the owner. It is told nothing else. */
+  wake?: () => void;
   /** An approval or question answered within this time needs no notice. */
   waitMs?: number;
   /** A turn shorter than this, that is not a scheduled job, was watched by its owner. */
@@ -64,6 +68,7 @@ export function startNotices(service: FaradayService, options: NoticeOptions = {
     if (now - (sentAt.get(kind) ?? -QUIET_MS) < QUIET_MS) return;
     sentAt.set(kind, now);
     send(NOTICES[kind]);
+    if (kind === "approval" || kind === "question") options.wake?.();
   };
 
   const later = (check: () => void): void => {
@@ -116,7 +121,8 @@ export function startNotices(service: FaradayService, options: NoticeOptions = {
     }
   });
   // The reminder's own words may be private, so the notice only says that one is due.
-  const unheard = service.onReminder(() => say("reminder"));
+  // A watch comes the same way as a reminder.
+  const unheard = service.onReminder((job) => say(job.kind !== "watch" ? "reminder" : job.enabled ? "watch" : "watchStopped"));
   running.set(service, { notice: say });
 
   return {

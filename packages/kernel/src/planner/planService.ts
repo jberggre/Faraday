@@ -16,7 +16,7 @@ import { proposeFromOutcome } from "./outcomes.ts";
 import { makeRunStep, type StepRunners } from "./planRunStep.ts";
 import { PlanStore } from "./planStore.ts";
 import { planTask, type PlannerModel } from "./planTask.ts";
-import { routePlan } from "./routePlan.ts";
+import { routePlan, routeSpread, sideBySide } from "./routePlan.ts";
 
 export type { StepRunners, StepContext } from "./planRunStep.ts";
 
@@ -29,6 +29,7 @@ export type PlanServiceDeps = {
   runners: StepRunners;
   /** When true, a helper step's limit error marks its pools full until the parsed reset. Off by default. */
   learnLimits?: boolean;
+  stopPollMs?: number;
 };
 
 export type CreatePlanInput = { task: string; sessionId: string; chatPrivate: boolean; origin: "owner" | "untrusted" };
@@ -38,7 +39,8 @@ export type PlanView = { plan: RoutedPlan; lastRun?: DispatchResult };
 const LOCAL = "local";
 const OWNER_REASON = "chosen by owner";
 const STEP_DURATION_MS = 600_000;
-const ONE_REQUEST = { requests: 1, tokensIn: 0, tokensOut: 0, usd: 0 };
+// The token figures are a rough guess at one helper step, so that a nearly spent token allowance is not overrun.
+const ONE_REQUEST = { requests: 1, tokensIn: 20_000, tokensOut: 2_000, usd: 0 };
 const ZERO_UNITS = { requests: 0, tokensIn: 0, tokensOut: 0, usd: 0 };
 
 /** Every step is estimated as one request over ten minutes; the model's own estimates are never used. */
@@ -58,6 +60,25 @@ export class PlanService {
     this.ledger = new LedgerStore(deps.db);
     this.store = new PlanStore(deps.db);
     this.cfg = loadRoutingConfig(deps.db);
+    // A plan cannot still be running when the service that ran it is new.
+    this.store.failInterrupted();
+  }
+
+  /**
+   * Puts a stopped plan back up for approval with only its unfinished parts left to run. They are routed
+   * again, and a provider that just hit its limit or declined is left out.
+   */
+  retry(id: string, now: string): RoutedPlan {
+    const plan = this.store.get(id);
+    if (plan === null) throw new Error(`no plan ${id}`);
+    const unchecked = plan.state === "done" && (this.store.getLastRun(id)?.unchecked?.length ?? 0) > 0;
+    if (plan.state !== "failed" && plan.state !== "rejected" && !unchecked) throw new Error(`plan ${id} is ${plan.state}; only a stopped plan can be tried again`);
+    if (this.aborters.has(id)) throw new Error("the last run is still stopping; try again in a moment");
+    this.ledger.expireReservations(now);
+    const spent = this.store.getLastRun(id)?.blocked;
+    const ready = new Set(this.deps.readyProviders());
+    if (spent !== undefined) ready.delete(spent);
+    return this.store.replaceSteps(id, this.rerouteSteps(plan, now, ready), "proposed");
   }
 
   /** Pooled providers from the ledger plus registry helpers; only ready providers are automatable. */
@@ -109,6 +130,11 @@ export class PlanService {
     const runStep = makeRunStep({ plan, sessionId, runId, runners: this.deps.runners, ready, now, onLimit });
     const ac = new AbortController();
     this.aborters.set(id, ac);
+    // The STOP switch and the chat's Stop button end the parts that are already running, not only the next ones.
+    const watch = setInterval(() => {
+      if (this.deps.runners.autonomyStopped() || this.deps.runners.runStopped?.(runId)) this.cancel(id);
+    }, this.deps.stopPollMs ?? 500);
+    watch.unref();
     const dispatch = dispatchPlan(id, {
       store: this.store,
       ledger: this.ledger,
@@ -124,7 +150,8 @@ export class PlanService {
         // The plan state is best effort here; the result below still says what happened.
       }
       return { status: "stopped", reason: `the run broke: ${error instanceof Error ? error.message : String(error)}` };
-    }).then((result) => {
+    }).then((result) => this.testAtEnd(plan, sessionId, runId, result)).then((result) => {
+      clearInterval(watch);
       this.aborters.delete(id);
       this.store.setLastRun(id, result);
       try {
@@ -138,6 +165,25 @@ export class PlanService {
     return { plan: this.store.get(id) as RoutedPlan, dispatch };
   }
 
+  /** A finished plan says whether the project's tests pass, or that the result was not tested. A step's word is not enough. */
+  private async testAtEnd(plan: RoutedPlan, sessionId: string, runId: string, result: DispatchResult): Promise<DispatchResult> {
+    // A plan that stopped has said which step and why. It also says where the tests stand.
+    if (result.status === "stopped" && result.reason !== "cancelled by owner") return { ...result, reason: `${result.reason ?? "a step did not finish"}; the tests were not run` };
+    if (result.status !== "ran" || !this.deps.runners.finalTests) return result;
+    // Still running as far as anyone watching is concerned: the tests may wait for a yes.
+    this.store.setState(plan.id, "running");
+    let tested: { passed?: boolean; line: string } | null;
+    try {
+      tested = await this.deps.runners.finalTests(plan, sessionId, runId);
+    } catch (error) {
+      tested = { line: `the result was not tested: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    this.store.setState(plan.id, tested?.passed === false ? "failed" : "done");
+    if (tested === null) return result;
+    const reason = [result.reason, tested.line].filter(Boolean).join("; ");
+    return tested.passed === false ? { ...result, status: "stopped", reason } : { ...result, reason };
+  }
+
   /** Changes a step's provider or model. Only `local` or a ready provider; a private plan stays local. */
   editStep(id: string, stepId: string, change: { provider?: string; model?: string }, now: string): RoutedPlan {
     const plan = this.store.get(id);
@@ -147,7 +193,7 @@ export class PlanService {
     const nextProvider = change.provider ?? existing.provider;
     let nextModel = change.model;
     if (change.provider !== undefined && change.provider !== LOCAL) {
-      if (plan.private) throw new Error("a private plan stays on this machine; only local can be chosen");
+      if (plan.private || existing.private) throw new Error("a private step stays on this machine; only local can be chosen");
       const known = this.candidates(now).find((c) => c.providerId === change.provider);
       if (known === undefined) throw new Error(`${change.provider} is not a provider Faraday knows`);
       if (!known.automatable) throw new Error(`${change.provider} is not connected for plan steps`);
@@ -183,7 +229,9 @@ export class PlanService {
   private recordOutcomes(plan: RoutedPlan, result: DispatchResult, now: string): void {
     if (result.status !== "ran") return;
     for (const step of plan.steps) {
-      if (step.provider === LOCAL) continue;
+      // Only a build that another step reviewed, and passed, says anything about how good its provider is.
+      const reviews = step.kind === "build" ? plan.steps.filter((other) => other.kind === "review" && other.dependsOn.includes(step.id)) : [];
+      if (step.provider === LOCAL || reviews.length === 0 || reviews.some((review) => result.unchecked?.includes(review.id))) continue;
       try {
         proposeFromOutcome(
           this.deps.db,
@@ -203,8 +251,8 @@ export class PlanService {
     if (plan.state !== "proposed" && plan.state !== "approved" && plan.state !== "running") {
       throw new Error(`plan ${id} is ${plan.state}; only a proposed, approved or running plan can be cancelled`);
     }
+    // The aborter stays until the run has ended, so a retry cannot start on top of it.
     this.aborters.get(id)?.abort();
-    this.aborters.delete(id);
     this.store.setState(id, "rejected");
     for (const s of plan.steps) this.ledger.release(id, s.id);
     return { ...plan, state: "rejected" };
@@ -221,6 +269,11 @@ export class PlanService {
     const assigned = new Map<string, string>();
     const out: RoutedStep[] = [];
     for (const step of plan.steps) {
+      if (plan.done?.[step.id] !== undefined) {
+        assigned.set(step.id, step.provider);
+        out.push(step);
+        continue;
+      }
       let pool = this.liveCandidates(now, ready);
       const build = verifiedBuild(plan, step);
       if (build !== undefined) {
@@ -228,7 +281,7 @@ export class PlanService {
         pool = pool.filter((c) => c.providerId !== buildProvider);
       }
       const est = estimateStep(step.kind);
-      const routeStep: RouteStep = { kind: step.kind, private: plan.private, ...est };
+      const routeStep: RouteStep = { kind: step.kind, private: plan.private || step.private === true, ...est };
       const ownerPick = step.reason === OWNER_REASON && step.provider !== LOCAL
         ? route(routeStep, pool.filter((c) => c.providerId === step.provider), this.cfg, now)
         : undefined;
@@ -236,7 +289,7 @@ export class PlanService {
         ? undefined
         : ownerPick && "model" in ownerPick
           ? ownerPick
-          : route(routeStep, pool, this.cfg, now);
+          : routeSpread(routeStep, pool, sideBySide(step, out), this.cfg, now);
       if (pick === undefined || !("model" in pick)) {
         const reason = step.reason === OWNER_REASON && step.provider === LOCAL ? OWNER_REASON : (pick?.reason ?? step.reason);
         assigned.set(step.id, LOCAL);
@@ -287,12 +340,11 @@ export class PlanService {
         let pool = this.liveCandidates(now, ready);
         const build = verifiedBuild(plan, step);
         if (build !== undefined) pool = pool.filter((c) => c.providerId !== build.provider);
-        const routeStep: RouteStep = { kind: step.kind, private: plan.private, ...estimateStep(step.kind) };
-        if (step.reason === OWNER_REASON) {
-          if (step.provider === LOCAL) return null;
-          const own = route(routeStep, pool.filter((c) => c.providerId === step.provider), this.cfg, now);
-          if ("model" in own) return own.choice;
-        }
+        const routeStep: RouteStep = { kind: step.kind, private: plan.private || step.private === true, ...estimateStep(step.kind) };
+        // What was approved stands for as long as it can still take the step.
+        if (step.provider === LOCAL) return null;
+        const own = route(routeStep, pool.filter((c) => c.providerId === step.provider), this.cfg, now);
+        if ("model" in own) return own.choice;
         const pick = route(routeStep, pool, this.cfg, now);
         return "model" in pick ? pick.choice : null;
       });

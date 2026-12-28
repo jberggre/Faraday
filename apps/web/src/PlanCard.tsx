@@ -2,7 +2,7 @@
 // All words come from planCardModel.ts. SessionPlanCard is the only mount; it shows nothing unless a plan exists for the session.
 import { useEffect, useState } from "react";
 import type { RoutedPlan } from "@faraday/protocol";
-import { approvePlan, editPlanStep, forgetPlanForSession, loadPlan, planIdForSession, recoverPlanIdForSession, rejectPlan, removePlanStep, type PlanView } from "./planApi.ts";
+import { approvePlan, editPlanStep, forgetPlanForSession, loadPlan, planIdForSession, recoverPlanIdForSession, rejectPlan, removePlanStep, retryPlan, type PlanView } from "./planApi.ts";
 import { planCardView, plansOffNote, providerOptions, shouldPollPlan, type LastRunShape, type PlanStepLine } from "./planCardModel.ts";
 import type { NotifyFn } from "./types.ts";
 import { Badge, Button, statusTone } from "./ui.tsx";
@@ -12,6 +12,7 @@ export interface PlanCardProps {
   lastRun?: LastRunShape;
   busy?: boolean;
   onApprove: () => void;
+  onRetry?: () => void;
   onReject: () => void;
   onRemove: (stepId: string) => void;
   onEdit: (stepId: string, change: { provider: string; model: string }) => void;
@@ -65,7 +66,7 @@ function StepEditor({
   );
 }
 
-export function PlanCard({ plan, lastRun, busy = false, onApprove, onReject, onRemove, onEdit }: PlanCardProps) {
+export function PlanCard({ plan, lastRun, busy = false, onApprove, onReject, onRetry, onRemove, onEdit }: PlanCardProps) {
   const view = planCardView(plan, lastRun);
   const [editing, setEditing] = useState<string | null>(null);
   const [dismissedOfferFor, setDismissedOfferFor] = useState<string | null>(null);
@@ -74,7 +75,7 @@ export function PlanCard({ plan, lastRun, busy = false, onApprove, onReject, onR
     <section className="fa-plan" aria-label="Plan for this task">
       <div className="fa-plan-head">
         <strong>{view.task}</strong>
-        <Badge tone={statusTone(plan.state)}>{view.stateLabel}</Badge>
+        <Badge tone={view.stateLabel === "Done, not fully checked" ? "warn" : statusTone(plan.state)}>{view.stateLabel}</Badge>
       </div>
       {view.banner && (
         <p className="fa-plan-banner" role="note">
@@ -158,6 +159,13 @@ export function PlanCard({ plan, lastRun, busy = false, onApprove, onReject, onR
           )}
         </div>
       )}
+      {buttons.retry && onRetry && (
+        <div className="fa-plan-actions">
+          <Button variant="primary" size="sm" disabled={busy} onClick={onRetry}>
+            {plan.state === "done" ? "Run the checks again" : "Try the unfinished parts again"}
+          </Button>
+        </div>
+      )}
       {view.lastRun && <p className="fa-small-note">{view.lastRun}</p>}
       {view.offer && dismissedOfferFor !== plan.id && (
         <div className="fa-plan-banner" role="note" aria-label={view.offer.title}>
@@ -168,7 +176,7 @@ export function PlanCard({ plan, lastRun, busy = false, onApprove, onReject, onR
           )}
           <p className="fa-small-note">
             {plan.state === "failed"
-              ? "Create a new plan set to This computer only, or wait for reset."
+              ? "Try the unfinished parts again with another provider, or wait for the reset."
               : "Edit a step to switch to This computer (local) or wait for reset."}
           </p>
           <div className="fa-plan-actions">
@@ -279,6 +287,7 @@ export function SessionPlanCard({
       busy={busy}
       onApprove={() => void run(() => approvePlan(view.plan.id))}
       onReject={() => void run(() => rejectPlan(view.plan.id))}
+      onRetry={() => void run(() => retryPlan(view.plan.id))}
       onRemove={(stepId) => void run(() => removePlanStep(view.plan.id, stepId))}
       onEdit={(stepId, change) => void run(() => editPlanStep(view.plan.id, stepId, change))}
     />

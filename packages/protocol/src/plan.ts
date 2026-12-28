@@ -31,6 +31,8 @@ export type PlanStep = {
   kind: StepKind;
   dependsOn: string[];
   gui?: GuiScope;
+  /** Stays on this computer, with every step that needs it. */
+  private?: boolean;
 };
 
 export type RoutingPlan = {
@@ -53,4 +55,6 @@ export type RoutedPlan = Omit<RoutingPlan, "steps"> & {
   steps: RoutedStep[];
   droppedVerify?: string;
   state: "proposed" | "approved" | "rejected" | "running" | "done" | "failed";
+  /** Parts that have really finished, with what each reported. A retry does not run them again. */
+  done?: Record<string, string>;
 };

@@ -93,7 +93,7 @@ test("an unmodified old agents.json gains the read-only tools for built-in roles
       assert.ok(tools.includes("fs_outline"), `${id} has fs_outline`);
       assert.ok(tools.includes("fs_read_range"), `${id} has fs_read_range`);
     }
-    assert.deepEqual(readStamp(seeded.configDir), { defaultsVersion: 2, undone: false });
+    assert.deepEqual(readStamp(seeded.configDir), { defaultsVersion: 3, undone: false });
   } finally {
     seeded.cleanup();
   }
@@ -174,7 +174,7 @@ test("the backup exists and equals the original bytes", () => {
     new ConfigStore(join(seeded.root, "data"));
     const backups = backupsIn(seeded.configDir);
     assert.equal(backups.length, 1);
-    assert.match(backups[0], /^agents\.json\.bak-before-defaults-v2-/);
+    assert.match(backups[0], /^agents\.json\.bak-before-defaults-v3-/);
     assert.equal(readFileSync(join(seeded.configDir, backups[0]), "utf8"), original);
   } finally {
     seeded.cleanup();
@@ -196,7 +196,7 @@ test("undo restores the exact original bytes and stays undone on the next load",
     assert.equal(readFileSync(seeded.agentsPath, "utf8"), original);
     assert.equal(backupsIn(seeded.configDir).length, 1);
     assert.ok(!roleById(again.agents as Role[], "front-desk").tools.includes("fs_outline"));
-    assert.deepEqual(readStamp(seeded.configDir), { defaultsVersion: 2, undone: true });
+    assert.deepEqual(readStamp(seeded.configDir), { defaultsVersion: 3, undone: true });
   } finally {
     seeded.cleanup();
   }
@@ -205,7 +205,7 @@ test("undo restores the exact original bytes and stays undone on the next load",
 test("a file already at the current defaults version is untouched and gets no backup", () => {
   const original = JSON.stringify(legacyRoles(), null, 2);
   const seeded = seed(original);
-  const stamp = JSON.stringify({ defaultsVersion: 2, undone: false }, null, 2);
+  const stamp = JSON.stringify({ defaultsVersion: 3, undone: false }, null, 2);
   writeFileSync(stampPath(seeded.configDir), stamp);
   try {
     const store = new ConfigStore(join(seeded.root, "data"));
@@ -270,7 +270,7 @@ test("the pending note lists what was added until it is acknowledged", () => {
     const store = new ConfigStore(dataDir);
     const note = store.pendingMigrationNote();
     assert.ok(note);
-    assert.equal(note.version, 2);
+    assert.equal(note.version, 3);
     assert.ok(existsSync(note.backupPath));
     const frontDesk = note.added.find((entry) => entry.role === "front-desk");
     assert.deepEqual(frontDesk?.tools, ["fs_outline", "fs_read_range"]);
@@ -305,7 +305,7 @@ test("a fresh install writes a bare agents.json and a current defaults version",
     const store = new ConfigStore(dataDir);
     const configDir = join(dataDir, "config");
     assert.ok(Array.isArray(JSON.parse(readFileSync(join(configDir, "agents.json"), "utf8"))));
-    assert.deepEqual(readStamp(configDir), { defaultsVersion: 2, undone: false });
+    assert.deepEqual(readStamp(configDir), { defaultsVersion: 3, undone: false });
     assert.equal(store.pendingMigrationNote(), null);
     assert.equal(backupsIn(configDir).length, 0);
   } finally {
@@ -319,7 +319,7 @@ test("a corrupt defaults-version.json counts as version 0", () => {
     writeFileSync(stampPath(seeded.configDir), "{ not json");
     const store = new ConfigStore(join(seeded.root, "data"));
     assert.ok(roleById(store.agents as Role[], "front-desk").tools.includes("fs_outline"));
-    assert.deepEqual(readStamp(seeded.configDir), { defaultsVersion: 2, undone: false });
+    assert.deepEqual(readStamp(seeded.configDir), { defaultsVersion: 3, undone: false });
   } finally {
     seeded.cleanup();
   }
@@ -343,7 +343,7 @@ test("an already stamped agents.json keeps its exact bytes when faraday.json is 
   const original = JSON.stringify(legacyRoles(), null, 2);
   const seeded = seed(original);
   try {
-    writeFileSync(stampPath(seeded.configDir), JSON.stringify({ defaultsVersion: 2, undone: false }, null, 2));
+    writeFileSync(stampPath(seeded.configDir), JSON.stringify({ defaultsVersion: 3, undone: false }, null, 2));
     rmSync(join(seeded.configDir, "faraday.json"));
     new ConfigStore(join(seeded.root, "data"));
     assert.equal(readFileSync(seeded.agentsPath, "utf8"), original);

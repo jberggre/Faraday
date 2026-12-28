@@ -19,6 +19,7 @@ function Muted({ children }: { children: ReactNode }) {
 export function ChangesTab({ ctx }: { ctx: PanelContext }) {
   const { detail, state, refresh, notify } = ctx;
   const revert = async (runId: string) => {
+    if (!window.confirm("Put the files back as they were before this run? Changes made to them since are lost.")) return;
     try {
       const result = await apiPost<{ restored: number; skipped: string[] }>(`/runs/${runId}/revert`);
       notify(`Reverted ${result.restored} file(s).${result.skipped.length ? ` Skipped: ${result.skipped.join("; ")}` : ""}`, "ok");

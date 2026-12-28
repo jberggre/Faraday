@@ -3,7 +3,11 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { rememberTools, type NewSchedule } from "./remember.ts";
-import { mkdir, open, readFile, writeFile } from "node:fs/promises";
+import { watchTool, type WatchInput } from "./watch.ts";
+import { mailTools, type MailAccess } from "./mail/tools.ts";
+import { chatSearchTool } from "./chatSearch.ts";
+import { mkdir, open, readFile } from "node:fs/promises";
+import { writeWhole } from "./writeWhole.ts";
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { Action, Workspace } from "@faraday/protocol";
 import { clampText, newId } from "@faraday/protocol";
@@ -12,7 +16,7 @@ import type { CommandReach } from "@faraday/sys";
 import { isProtectedRead } from "./policy.ts";
 import { commandAccess, commandReach, hidesOwnData, hidesSignIn, markPersonal, mayShow, mayShowOutside, strictReach, toolPath } from "./reachRun.ts";
 import type { ReachState } from "./reachRun.ts";
-import { within } from "./reach.ts";
+import { hideSecrets, within } from "./reach.ts";
 import { keepOutput, readOutput } from "./commandOutput.ts";
 import { lookWithOllama } from "./imageCheck.ts";
 import { canTryAgain, type PictureRecord } from "./pictureRender.ts";
@@ -21,6 +25,8 @@ import { applyLineRangeEdit, hashLines } from "./lineRangeEdit.ts";
 import { autoCheck, countFileLines, rangeText } from "./editLines.ts";
 import { fetchReadable, parseFetchUrl } from "./webFetch.ts";
 import { refuseNonUtf8 } from "./utf8File.ts";
+import { withOffice } from "./officeTools.ts";
+import { officeKind, officeLines, readOfficeLines } from "./office/index.ts";
 
 export { parseFetchUrl };
 
@@ -39,12 +45,21 @@ export interface ToolContext {
   outputs?: Map<string, string>;
   callbacks: {
     searchMemory: (query: string) => string;
+    /** The owner's earlier chats. Left out where they may not be searched. */
+    searchChats?: (query: string) => string;
     addMemory: (text: string) => string;
     addSchedule?: (made: NewSchedule) => string;
     /** How a task set up from this chat will run, for the approval card. */
     describeTaskRun?: () => string;
+    /** The approval card for a watch; throws when it cannot be set up. */
+    describeWatch?: (input: WatchInput) => string;
+    addWatch?: (input: WatchInput) => string;
+    /** What the owner wrote to start this run. */
+    ownerWords?: () => string;
     factStaysLocal?: () => boolean;
     draftMail: (to: string, subject: string, body: string) => string;
+    /** Reading mail and calendar, and keeping reply drafts. */
+    mail?: MailAccess;
     delegate: (helperId: string, prompt: string, mode?: string) => Promise<string>;
     subagent: (prompt: string, role: string) => Promise<string>;
     spawnBackground: (command: string, network?: boolean) => Promise<string>;
@@ -200,6 +215,16 @@ function previewPath(ctx: ToolContext, path: string): string {
   return toolPath(ctx.workspace.path, path, "read", { ...state, current: () => ({ ...state.current(), local: true, read: "computer" }), personal: { reads: 0, note() {} } });
 }
 
+/** How many characters the file that would be written over holds. 0 when there is none, or it cannot be read. */
+function lengthThere(ctx: ToolContext, path: string): number {
+  try {
+    const full = previewPath(ctx, path);
+    return statSync(full).size > 2_000_000 ? statSync(full).size : readFileSync(full, "utf8").length;
+  } catch {
+    return 0;
+  }
+}
+
 /** Where a saved change is undone. A full path is only ever saved after the owner approved a change outside the project. */
 export function checkpointPath(workspaceRoot: string, path: string): string {
   return isAbsolute(path) ? path : safeResolve(workspaceRoot, path);
@@ -340,6 +365,30 @@ function readSmallFile(path: string, maxBytes = 80_000): string | null {
   }
 }
 
+// A small model took the number and tab before each line for part of a data file, and wrote scripts that split on them.
+// In 38 of 38 failed script runs of one model it did. So a data file's footer says what the file itself holds.
+const DATA_FILE = /\.(csv|tsv|jsonl?|log)$/i;
+const FIRST_LINE_SHOWN = 120;
+function numberNote(rel: string, firstLine: string | undefined): string {
+  if (!DATA_FILE.test(rel) || firstLine === undefined) return "";
+  const first = firstLine.replace(/\r$/, "");
+  const shown = first.length > FIRST_LINE_SHOWN ? `starts with exactly ${JSON.stringify(first.slice(0, FIRST_LINE_SHOWN))}` : `is exactly ${JSON.stringify(first)}`;
+  return `. The number and tab before each line are added by this tool. They are not in the file: its first line ${shown}`;
+}
+
+const SEARCH_OFFICE = 60;
+const SEARCH_PDF = 15;
+
+/** The lines of a PDF, Word or Excel file for a search, or null when it was not opened. */
+async function searchable(file: string, kind: string, opened: { office: number; pdf: number }): Promise<string[] | null> {
+  if ((kind === "pdf" ? ++opened.pdf > SEARCH_PDF : ++opened.office > SEARCH_OFFICE) || (statSync(file, { throwIfNoEntry: false })?.size ?? 0) > 5_000_000) return null;
+  try {
+    return kind === "pdf" ? (await readOfficeLines(file)).lines : officeLines(file);
+  } catch {
+    return null;
+  }
+}
+
 // fs_read_range: at most 200 lines and 60 KB of text per call.
 const READ_RANGE_MAX_LINES = 200;
 const READ_RANGE_BYTES = 60_000;
@@ -375,9 +424,9 @@ async function readRange(rel: string, full: string, startLine: number, endLine: 
   // The hash covers exactly the lines shown; pass it back as expectedHash to fs_edit_lines.
   const hash = `Range hash: ${hashLines(content, startLine, last)}`;
   if (last < Math.min(endLine, total)) {
-    return { ok: true, output: `${body}\n[${rel}: Showing lines ${startLine}-${last} of ${total}. Ask for ${last + 1} onward.]\n${hash}` };
+    return { ok: true, output: `${body}\n[${rel}: Showing lines ${startLine}-${last} of ${total}. Ask for ${last + 1} onward${numberNote(rel, lines[0])}.]\n${hash}` };
   }
-  return { ok: true, output: `${body}\n[${rel}: lines ${startLine}-${last} of ${total}]\n${hash}` };
+  return { ok: true, output: `${body}\n[${rel}: lines ${startLine}-${last} of ${total}${numberNote(rel, lines[0])}]\n${hash}` };
 }
 
 // Text over 200 KB: returns numbered lines from offset until the 200 KB budget or the limit
@@ -402,7 +451,12 @@ async function readLargeText(rel: string, full: string, offset: number, requeste
   }
   const first = Math.min(offset + 1, lines.length);
   const note = next < lines.length ? `, file is larger than 200 KB; read more with offset=${next + 1} and limit=400` : "";
-  return { ok: true, output: `${shown.join("\n")}\n[${rel}: lines ${first}-${next} of ${lines.length}${note}]` };
+  return { ok: true, output: `${shown.join("\n")}\n[${rel}: lines ${first}-${next} of ${lines.length}${note}${numberNote(rel, lines[0])}]` };
+}
+
+// A command that succeeded and printed nothing says so, so a small model changes something instead of running it again.
+function printedNothing(result: { exitCode: number | null; timedOut: boolean; stdout: string; stderr: string }): string {
+  return result.exitCode === 0 && !result.timedOut && result.stdout.trim() === "" && result.stderr.trim() === "" ? "The command printed nothing." : "";
 }
 
 const COMMON_CAPS = {
@@ -472,7 +526,7 @@ function markingPersonal(tool: ToolDefinition): ToolDefinition {
 }
 
 export function createTools(): ToolDefinition[] {
-  return toolList().map(markingPersonal);
+  return toolList().map((tool) => markingPersonal(withOffice(tool, { preview: previewPath, shownPath })));
 }
 
 function toolList(): ToolDefinition[] {
@@ -551,9 +605,11 @@ function toolList(): ToolDefinition[] {
         const limit = Math.max(1, Math.floor(numericArg(args, "limit", 400)));
         const content = await readFile(full, "utf8");
         const lines = content.split("\n");
+        // In a data file the empty piece after the last line break is not shown as one more line.
+        if (DATA_FILE.test(rel) && lines.length > 1 && lines.at(-1) === "") lines.pop();
         const slice = lines.slice(offset, offset + limit);
         const body = slice.map((line, i) => `${offset + i + 1}\t${line}`).join("\n");
-        const meta = `\n[${rel}: lines ${offset + 1}-${Math.min(offset + limit, lines.length)} of ${lines.length}${lines.length > offset + limit ? ", file is larger; read more if needed" : ""}]`;
+        const meta = `\n[${rel}: lines ${offset + 1}-${Math.min(offset + limit, lines.length)} of ${lines.length}${lines.length > offset + limit ? ", file is larger; read more if needed" : ""}${numberNote(rel, lines[0])}]`;
         return { ok: true, output: clampText(body + meta, 60_000) };
       },
     },
@@ -716,9 +772,23 @@ function toolList(): ToolDefinition[] {
         const matches: string[] = [];
         const tooBig: string[] = [];
         let notText = 0;
+        // Opening PDF, Word and Excel files takes longer than reading text, so a search opens only so many.
+        const opened = { office: 0, pdf: 0 };
+        const unopened: string[] = [];
         for (const file of files) {
           const rel = shownPath(ctx.workspace.path, file);
           if (isProtectedRead(rel)) continue;
+          const office = officeKind(file);
+          if (office) {
+            const lines = await searchable(file, office, opened);
+            if (lines === null) unopened.push(rel);
+            for (const line of lines ?? []) {
+              if (matches.length >= 60) break;
+              if (line.toLowerCase().includes(query)) matches.push(`${rel}: ${hideSecrets(line).slice(0, 220)}`);
+            }
+            if (matches.length >= 60) break;
+            continue;
+          }
           const binary = BINARY_EXTENSIONS.has(extname(file).slice(1).toLowerCase());
           const text = binary ? null : readSmallFile(file, SEARCH_BYTES);
           if (text === null) {
@@ -740,7 +810,8 @@ function toolList(): ToolDefinition[] {
         if (matches.length >= 60) gaps.push("only the first 60 matches are shown");
         else if (stopped) gaps.push(`only the first ${SEARCH_FILES} files were searched; search a subfolder to reach the rest`);
         if (tooBig.length > 0) gaps.push(`${tooBig.length} too big to search (over 200 KB): ${tooBig.slice(0, 5).join(", ")}${tooBig.length > 5 ? " and others" : ""}`);
-        if (matches.length === 0 && notText > 0) gaps.push(`${notText} ${notText === 1 ? "file that is" : "files that are"} not plain text, such as a PDF or a picture, not searched`);
+        if (unopened.length > 0) gaps.push(`${unopened.length} PDF, Word or Excel ${unopened.length === 1 ? "file" : "files"} not opened: ${unopened.slice(0, 5).join(", ")}${unopened.length > 5 ? " and others" : ""}`);
+        if (matches.length === 0 && notText > 0) gaps.push(`${notText} ${notText === 1 ? "file that is" : "files that are"} not text, such as a picture, not searched`);
         const found = matches.length > 0 ? matches.join("\n") : noMatchesText(textArg(args, "query"), ctx.workspace.path);
         const output = gaps.length > 0 ? `[Not everything was searched: ${gaps.join(". ")}.]\n${found}` : found;
         ctx.searchMemo?.set(key, output);
@@ -794,7 +865,7 @@ function toolList(): ToolDefinition[] {
         if (!before.includes(oldString)) throw new Error(notFoundMessage(rel, before, rawOld, isProtectedRead(rel)));
         if (before.split(oldString).length > 2) throw new Error(repeatedMessage(rel, before, oldString, isProtectedRead(rel)));
         const after = before.replace(oldString, () => newString);
-        await writeFile(full, after, "utf8");
+        await writeWhole(full, after);
         return {
           ok: true,
           output: `Edited ${rel}.\n${makeDiff(rel, oldString, newString)}`,
@@ -869,7 +940,7 @@ function toolList(): ToolDefinition[] {
           expectedHash: optText(args, "expectedHash"),
         });
         if (!edit.ok) throw new Error(edit.message);
-        await writeFile(full, edit.text, "utf8");
+        await writeWhole(full, edit.text);
         const newTotal = countFileLines(edit.text);
         const newRange =
           edit.addedLines > 0
@@ -890,14 +961,17 @@ function toolList(): ToolDefinition[] {
       description: COMMON_CAPS.write,
       parameters: { type: "object", required: ["path", "content"], properties: { path: { type: "string" }, content: { type: "string" }, allowShrink: { type: "boolean", description: "Must be true to overwrite an existing large file with much shorter content." } } },
       sideEffect: "workspace",
-      action(args) {
+      action(args, ctx) {
         const path = optText(args, "path") ?? "";
         const content = optText(args, "content") ?? "";
+        const had = lengthThere(ctx, path);
+        // Much less text than the file holds now is said on the card, before anyone says yes.
+        const summary = had > 200 && content.length < had * 0.7 ? `Replace ${path}: ${had} characters with only ${content.length}` : `Write ${path} (${content.length} characters)`;
         return {
           kind: "write",
           tool: "fs_write",
-          summary: `Write ${path} (${content.length} characters)`,
-          preview: { kind: "diff", body: `Write ${path}\n${clampText(content, 1500)}` },
+          summary,
+          preview: { kind: "diff", body: `${summary}\n${clampText(content, 1500)}` },
           effects: { files: [path] },
           dataClasses: [],
           reversible: true,
@@ -921,7 +995,7 @@ function toolList(): ToolDefinition[] {
           );
         }
         await mkdir(dirname(full), { recursive: true });
-        await writeFile(full, content, { encoding: "utf8", flag: ctx.createOnly ? "wx" : "w" }).catch((error: NodeJS.ErrnoException) => {
+        await writeWhole(full, content, ctx.createOnly).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "EEXIST") throw error;
           throw new Error(`${rel} now exists, so nothing was overwritten. Send fs_write again with a "path" of your choice.`);
         });
@@ -967,6 +1041,7 @@ function toolList(): ToolDefinition[] {
         const output = [
           `$ ${command}`,
           `exit ${result.exitCode ?? "null"}${result.timedOut ? " (timed out)" : ""} · ${result.durationMs} ms · sandboxed`,
+          printedNothing(result),
           result.stdout.trim(),
           result.stderr.trim(),
         ]
@@ -1018,6 +1093,7 @@ function toolList(): ToolDefinition[] {
         const output = [
           `$ ${command}`,
           `exit ${result.exitCode ?? "null"} · ${result.durationMs} ms · sandboxed`,
+          printedNothing(result),
           result.stdout.trim(),
           result.stderr.trim(),
         ]
@@ -1067,6 +1143,9 @@ function toolList(): ToolDefinition[] {
       },
     },
     ...rememberTools({ search: COMMON_CAPS.memorySearch, add: COMMON_CAPS.memoryAdd }),
+    watchTool,
+    chatSearchTool,
+    ...mailTools(),
     {
       name: "mail_draft",
       description: COMMON_CAPS.mailDraft,

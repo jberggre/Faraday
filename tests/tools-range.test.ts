@@ -188,7 +188,7 @@ test("fs_outline says when it fell back to the first lines of an unsupported fil
 test("fs_outline refuses a binary file the same way fs_read does", async (t) => {
   const tmp = tempDir();
   t.after(tmp.cleanup);
-  writeFileSync(join(tmp.dir, "doc.pdf"), "%PDF-1.4 plain looking text");
-  const result = await toolNamed("fs_outline").run({ path: "doc.pdf" }, contextFor(tmp.dir));
-  assert.equal(result.output, BINARY_MESSAGE("PDF document", "27 bytes"));
+  writeFileSync(join(tmp.dir, "doc.stl"), "solid plain looking text...");
+  const result = await toolNamed("fs_outline").run({ path: "doc.stl" }, contextFor(tmp.dir));
+  assert.equal(result.output, BINARY_MESSAGE("STL model", "27 bytes"));
 });

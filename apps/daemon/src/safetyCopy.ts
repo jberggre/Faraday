@@ -79,18 +79,25 @@ export function makeDailyCopy(service: FaradayService, now = new Date()): string
 
 /** Takes a deleted chat out of every copy. A copy that cannot be cleaned is removed. */
 export function forgetInCopies(dataDir: string, sessionId: string): void {
-  const root = copiesDir(dataDir);
+  changeCopies(dataDir, (store) => store.deleteSession(sessionId));
+}
+
+/** Deletes something from every copy too: the daily ones, the ones an update makes and backups made by hand. */
+export function changeCopies(dataDir: string, change: (store: Store) => void): void {
   const backups = join(dataDir, "backups");
+  const inFolders = (root: string, names: string[]) => names.map((name) => ({ path: join(root, name, "faraday.db"), remove: join(root, name) }));
+  const before = join(backups, "before-update");
   const byHand = existsSync(backups) ? readdirSync(backups).filter((name) => /^faraday-.*\.db$/.test(name)) : [];
   const copies = [
-    ...days(root).map((day) => ({ path: join(root, day, "faraday.db"), remove: join(root, day) })),
+    ...inFolders(copiesDir(dataDir), days(copiesDir(dataDir))),
+    ...inFolders(before, existsSync(before) ? readdirSync(before) : []),
     ...byHand.map((name) => ({ path: join(backups, name), remove: join(backups, name) })),
   ];
   for (const { path, remove } of copies) {
     let store: Store | undefined;
     try {
       store = new Store(path);
-      store.deleteSession(sessionId);
+      change(store);
       // Rewrites the file, so the deleted text is not left in its free space.
       store.db.exec("PRAGMA journal_mode = DELETE; VACUUM");
       store.close();

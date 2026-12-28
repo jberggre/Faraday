@@ -228,6 +228,9 @@ export class HelperLinker {
           check = undefined;
           continue;
         }
+        if (this.host.signInSaved(id) > 0) {
+          return this.say(job, id, "needs_sign_in", check.detail, `Your ${name} sign-in was saved, but Faraday's check could not use it. Details shows what ${name} said.`);
+        }
         if (check.end) {
           return this.say(job, id, "needs_sign_in", check.detail, check.end === "closed"
             ? "The sign-in window was closed before sign-in finished."

@@ -1,6 +1,7 @@
 // Orchestrator: run a proved external coding agent in a disposable copy of the
 // workspace, capture its answer, and apply only text changes with checkpoints.
 
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
@@ -25,6 +26,7 @@ import type { ExecSandboxSpec } from "../../../apps/sys/src/index.ts";
 import { probeSandbox, runExec } from "../../../apps/sys/src/index.ts";
 import type { HelperAdapter, HelperTaskMode } from "./helperRegistry.ts";
 import { wrapHelperPrompt } from "./helperRegistry.ts";
+import { classifyForLeaving } from "./fence.ts";
 import { SKIP_DIRS, copyWorkspaceFiltered } from "./helperCopy.ts";
 import { type FencePolicy, policyOf } from "./fenceFloor.ts";
 import { isProtectedWrite } from "./policy.ts";
@@ -33,6 +35,7 @@ import { dataDirDenyPaths } from "../../../apps/sys/src/denyMask.ts";
 import { defaultDataDir } from "./paths.ts";
 import { redactSignIn } from "./connect/redact.ts";
 import { isNotUtf8 } from "./utf8File.ts";
+import { AGY_KEYRING_OFF } from "./connect/terminal.ts";
 
 export interface HelperChange {
   path: string;
@@ -70,6 +73,8 @@ export interface HelperProofResult {
 }
 
 export interface HelperRunOptions {
+  /** Files with a loosely written password that the owner saw and said to send. */
+  send?: ReadonlySet<string>;
   prompt: string;
   mode: HelperTaskMode;
   workspacePath: string;
@@ -79,6 +84,8 @@ export interface HelperRunOptions {
   dataDir?: string;
   /** Optional abort signal to kill the running helper process and skip applying changes. */
   signal?: AbortSignal;
+  /** Parts of one plan: keep changes to different lines of a file another part changed meanwhile. */
+  merge?: boolean;
 }
 
 const MAX_SNAPSHOT_BYTES = 512 * 1024;
@@ -119,6 +126,8 @@ export function safeHelperEnv(adapter: HelperAdapter): NodeJS.ProcessEnv {
     const value = process.env[key];
     if (value !== undefined) env[key] = value;
   }
+  // A fixed value, never the owner's own bus.
+  if (adapter.id === "agy") Object.assign(env, AGY_KEYRING_OFF);
   return env;
 }
 
@@ -250,7 +259,7 @@ function currentText(path: string): string | null {
   }
 }
 
-function applyableChanges(workspaceRoot: string, changes: HelperChange[]): { changes: HelperChange[]; skipped: string[] } {
+function applyableChanges(workspaceRoot: string, changes: HelperChange[], merge = false): { changes: HelperChange[]; skipped: string[] } {
   const allowed: HelperChange[] = [];
   const skipped: string[] = [];
   for (const change of changes) {
@@ -264,7 +273,15 @@ function applyableChanges(workspaceRoot: string, changes: HelperChange[]): { cha
     }
     // A helper works for minutes. A file the owner changed or added meanwhile, or one the copy never had, is left alone.
     const full = join(workspaceRoot, change.path);
-    if (currentText(full) !== (change.existed ? change.before : null) || (change.existed && isNotUtf8(full))) {
+    const current = currentText(full);
+    if (merge && change.existed && current !== null && current !== change.before && !isNotUtf8(full)) {
+      const merged = mergeText(current, change.before ?? "", change.after ?? "");
+      if (merged !== null) {
+        allowed.push({ ...change, before: current, after: merged });
+        continue;
+      }
+    }
+    if (current !== (change.existed ? change.before : null) || (change.existed && isNotUtf8(full))) {
       skipped.push(`${change.path} (it differs on this computer from what the helper was given; not applied)`);
       continue;
     }
@@ -326,7 +343,7 @@ function commandPreview(adapter: HelperAdapter, args: string[]): string {
 }
 
 function outputOf(stdout: string, stderr: string): string {
-  const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+  const combined = [stdout.trim(), stderr.replace(UNKNOWN_DENY_RULE, "").trim()].filter(Boolean).join("\n");
   return clampText(combined || "(no output)", 20_000);
 }
 
@@ -503,6 +520,26 @@ export function helperSandbox(workspaceDir: string, command: string, dataDir?: s
   return spec;
 }
 
+/**
+ * Puts a helper's change to a file on top of a change made since it got its copy, when the two touch
+ * different lines. Null when they touch the same lines. `git merge-file` only reads the three texts.
+ */
+function mergeText(current: string, base: string, theirs: string): string | null {
+  const dir = mkdtempSync(join(tmpdir(), "faraday-merge-"));
+  try {
+    const paths = [current, base, theirs].map((text, index) => {
+      const path = join(dir, String(index));
+      writeFileSync(path, text, "utf8");
+      return path;
+    });
+    return execFileSync("git", ["merge-file", "-p", "-q", ...paths], { cwd: dir, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function runHelperTask(adapter: HelperAdapter, options: HelperRunOptions): Promise<HelperRunResult> {
   const prompt = options.prompt.trim();
   if (!prompt) throw new Error("A helper task needs a prompt.");
@@ -531,14 +568,20 @@ export async function runHelperTask(adapter: HelperAdapter, options: HelperRunOp
       commandPreview: commandPreview(adapter, args),
     };
   }
-  const copy = copyWorkspaceFiltered(options.workspacePath, options.policy ?? policyOf({ checks: false, keywords: [] }), { fenceContent: true });
+  const copy = copyWorkspaceFiltered(options.workspacePath, options.policy ?? policyOf({ checks: false, keywords: [] }), { fenceContent: true, ...(options.send ? { send: options.send } : {}) });
   const copyDir = copy.dest;
+  // The helper is told what it does not have, so it does not guess about it, and the owner is told too.
+  const missing = copy.leftOut.length > 0 ? `${copy.leftOut.slice(0, 40).join(", ")}${copy.leftOut.length > 40 ? ` and ${copy.leftOut.length - 40} more` : ""}` : "";
   try {
     const before = snapshotWorkspace(copyDir);
+    // Only names that could be sent as ordinary text are spelled out to the helper.
+    const sayable = copy.leftOut.filter((name) => !classifyForLeaving({ text: name, keywords: options.policy?.keywords ?? [] }).blocked).slice(0, 40);
+    const told = missing ? `${prompt}\n\nSome files of the project are not in your copy, because they may hold keys, sign-ins or private content${sayable.length ? `: ${sayable.join(", ")}` : ""}. Do not recreate them or guess what is in them.` : "";
+    const sent = !told ? args : options.mode === "build" ? adapter.buildArgs(wrapHelperPrompt(options.mode, told)) : adapter.reviewArgs(wrapHelperPrompt(options.mode, told));
     const newSettings = watchNewSettings(adapter.id);
     const result = await runExec({
       file: helperProgram(adapter.command),
-      args,
+      args: sent,
       cwd: copyDir,
       timeoutMs: options.timeoutMs ?? adapter.timeoutMs,
       env: safeHelperEnv(adapter),
@@ -553,6 +596,7 @@ export async function runHelperTask(adapter: HelperAdapter, options: HelperRunOp
     const after = snapshotWorkspace(copyDir);
     const diff = diffSnapshots(before, after);
     diff.skipped.push(...newSettings());
+    if (missing) diff.skipped.push(`left out of the helper's copy, as they may hold keys, sign-ins or private content: ${missing}`);
     const durationMs = Date.now() - started;
     const output = outputOf(result.stdout, result.stderr);
     const base = {
@@ -598,7 +642,7 @@ export async function runHelperTask(adapter: HelperAdapter, options: HelperRunOp
     }
     // Files whose key values were redacted in the copy hold replacement text, so their edits are never written back.
     const redactedSkips = diff.changes.filter((change) => copy.redacted.includes(change.path)).map((change) => `${change.path} (contained a redacted key value; not applied)`);
-    const safe = applyableChanges(options.workspacePath, diff.changes.filter((change) => !copy.redacted.includes(change.path)));
+    const safe = applyableChanges(options.workspacePath, diff.changes.filter((change) => !copy.redacted.includes(change.path)), options.merge);
     const applied = applyChanges(options.workspacePath, safe.changes);
     return { ...base, ok: true, appliedChanges: applied, skipped: [...diff.skipped, ...redactedSkips, ...safe.skipped] };
   } finally {

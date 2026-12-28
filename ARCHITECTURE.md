@@ -11,7 +11,7 @@ One local process, the daemon, holds everything. The web page and the terminal b
 | `apps/sys` | The edge to the operating system: running commands, and the bubblewrap sandbox with its proof |
 | `packages/protocol` | Shared types |
 | `packages/kernel` | Everything else: storage, policy, tools, models, runs, memory, jobs, helpers |
-| `packages/nebula` | The animated eye, Sparky and Vesper, drawn in text characters |
+| `packages/nebula` | Draws the Faraday eye logo in text characters |
 | `fixtures/calc-demo` | The sample project for a first task |
 
 Rules the code keeps:

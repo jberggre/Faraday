@@ -14,9 +14,9 @@ export function copyFixture(): { dir: string; cleanup: () => void } {
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-export async function makeService(browser?: ConstructorParameters<typeof FaradayService>[0]["browser"]): Promise<{ service: FaradayService; dataDir: string; cleanup: () => void }> {
+export async function makeService(browser?: ConstructorParameters<typeof FaradayService>[0]["browser"], keyring?: ConstructorParameters<typeof FaradayService>[0]["keyring"]): Promise<{ service: FaradayService; dataDir: string; cleanup: () => void }> {
   const tmp = tempDir();
-  const service = new FaradayService({ dataDir: join(tmp.dir, "data"), seedSample: false, startScheduler: false, browser });
+  const service = new FaradayService({ dataDir: join(tmp.dir, "data"), seedSample: false, startScheduler: false, browser, keyring });
   await service.init();
   return {
     service,

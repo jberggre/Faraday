@@ -3,11 +3,11 @@
 // sandbox proof passes. It never falls back to an unsandboxed shell.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { homedir } from "node:os";
-import { realpathSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { McpProcess, McpSpec } from "../../../packages/kernel/src/mcpClient.ts";
 import { checkSpec, resolveCommand, specHash, wrapperInstallPaths } from "../../../packages/kernel/src/mcpPolicy.ts";
-import { cachedSandboxProbe, denyMaskArgs, minimalEnv, signInPlaces, type SandboxProbe } from "./index.ts";
+import { cachedSandboxProbe, dataDirDenyPaths, dataDirs, denyMaskArgs, minimalEnv, signInPlaces, type SandboxProbe } from "./index.ts";
 import { trackStarted } from "./keyGuard.ts";
 import { openWayOut } from "./wayOut.ts";
 
@@ -68,12 +68,18 @@ export function spawnMcpProcess(spec: McpSpec, opts: McpSpawnOptions): McpProces
     const end = args.lastIndexOf("--");
     args.splice(end, args.length - end, ...way.args, "--", ...way.run(resolved, spec.args));
   }
-  const child = spawn(BWRAP, args, {
-    cwd: workspaceRoot,
-    env,
-    stdio: ["pipe", "pipe", "pipe"],
-    detached: true,
-  });
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(BWRAP, args, {
+      cwd: workspaceRoot,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true,
+    });
+  } catch (error) {
+    way?.close();
+    throw error;
+  }
   child.once("close", trackStarted(child.pid));
   if (way) child.once("close", way.close);
   return wrapChild(child);
@@ -90,45 +96,72 @@ export interface McpSandboxInput {
   denyPaths?: string[];
 }
 
-// The MCP sandbox. Same confinement as the run_command sandbox, plus: the owner's home is a tmpfs, so
-// nothing in it can be read; the workspace is the only writable place and sits inside that tmpfs; and
-// the listed programs are covered with an empty file. It is a separate function on purpose, so the
-// run_command arguments never change.
+// What a server sees of this computer: the system's programs and settings, and nothing else of the owner's.
+const SYSTEM_FOLDERS = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt"];
+/** Never shown whole, though one folder or file inside them may be named. */
+const TOO_WIDE = new Set(["/", "/home", "/mnt", "/media", "/srv", "/var", "/var/tmp", "/var/lib", "/root"]);
+
+// The MCP sandbox. It starts from an empty root: the system folders, the program and the files and folders named in
+// its arguments are there to read, the workspace is the only writable place, the owner's home is a tmpfs, and the
+// listed programs are covered with an empty file. It is a separate function on purpose, so the run_command arguments
+// never change.
 export function mcpSandboxArgs(input: McpSandboxInput): string[] {
   const workspace = input.workspaceRoot;
   const home = input.home;
-  const out = [
-    "--die-with-parent",
-    "--unshare-pid",
-    "--new-session",
-    "--ro-bind",
-    "/",
-    "/",
-    "--dev",
-    "/dev",
-    "--proc",
-    "/proc",
-    "--tmpfs",
-    "/tmp",
-  ];
-  if (home !== "/" && home !== "") out.push("--tmpfs", home);
-  // /run holds sockets that lead back to this computer (the desktop's message bus, for one). Binds below come on top.
+  const out = ["--die-with-parent", "--unshare-pid", "--new-session"];
+  for (const folder of SYSTEM_FOLDERS) {
+    if (isLink(folder)) out.push("--symlink", readlinkSync(folder), folder);
+    else if (existsSync(folder)) out.push("--ro-bind", folder, folder);
+  }
+  out.push("--ro-bind-try", "/sys", "/sys", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp");
+  // /run holds sockets that lead back to this computer (the desktop's message bus, for one), so it starts empty.
   out.push("--tmpfs", "/run", "--symlink", "/run", "/var/run");
+  const named = namedPaths(input);
+  for (const [at, real] of named) out.push("--ro-bind", real, at);
+  if (home !== "/" && home !== "") out.push("--tmpfs", home);
   // Faraday's mcp-servers folder, read-only, so programs in it run and nothing can change them. Only when it exists.
   const toolsDir = existingDir(input.serversDir);
   if (toolsDir !== null) out.push("--ro-bind", toolsDir, toolsDir);
   out.push("--bind", workspace, workspace, "--chdir", workspace);
+  const shown = [...SYSTEM_FOLDERS, ...named.keys(), workspace, ...(toolsDir === null ? [] : [toolsDir])];
+  // Under home or /tmp a path is already gone, unless a bind brought it back.
+  const inside = (p: string) => shown.some((dir) => isUnder(p, dir)) && !(isUnder(p, home) && !isUnder(p, workspace) && !(toolsDir !== null && isUnder(p, toolsDir)));
+  // A link is covered where it leads, which is what would be read.
   for (const file of input.hiddenFiles) {
-    // A path under home or /tmp is gone inside the sandbox already, and binding there would fail.
-    if (isUnder(file, home) || isUnder(file, "/tmp")) continue;
-    out.push("--ro-bind", "/dev/null", file);
+    const real = realOf(file);
+    if (inside(real)) out.push("--ro-bind", "/dev/null", real);
   }
-  // Masks go after every bind. Under home or /tmp a path is already gone, unless a bind brought it back.
-  const bound = (p: string) => isUnder(p, workspace) || (toolsDir !== null && isUnder(p, toolsDir));
-  out.push(...denyMaskArgs([...(input.denyPaths ?? []), ...(home ? signInPlaces(home) : [])], (p) => bound(p) || !(isUnder(p, home) || isUnder(p, "/tmp"))));
+  // Masks go after every bind.
+  // Faraday's own key and records stay out of sight, also when a named folder holds them.
+  out.push(...denyMaskArgs([...(input.denyPaths ?? []), ...(home ? signInPlaces(home) : []), ...dataDirs().flatMap(dataDirDenyPaths)], inside));
   out.push("--unshare-net");
   out.push("--", input.file, ...input.args);
   return out;
+}
+
+/** What the approved command names outside the system folders: its program, and each file or folder in its arguments.
+ *  A script inside a package brings the package, so that its own modules load. Where it appears, then what it is. */
+function namedPaths(input: McpSandboxInput): Map<string, string> {
+  const found = new Map<string, string>();
+  const home = realOf(input.home);
+  for (const value of [input.file, ...input.args]) {
+    const given = value.startsWith("--") && value.includes("=") ? value.slice(value.indexOf("=") + 1) : value;
+    if (!isAbsolute(given) || !existsSync(given)) continue;
+    const real = realOf(given);
+    let show = real;
+    if (statSync(real).isFile()) {
+      let up = dirname(real);
+      while (!TOO_WIDE.has(up) && !existsSync(join(up, "package.json"))) up = dirname(up);
+      show = !TOO_WIDE.has(up) ? up : TOO_WIDE.has(dirname(real)) ? real : dirname(real);
+    }
+    // Home is hidden whatever is named in it, and so is any folder that holds it. The system folders are there already.
+    if (TOO_WIDE.has(show) || isUnder(show, "/tmp") || isUnder(show, home) || isUnder(home, show) || SYSTEM_FOLDERS.some((dir) => isUnder(show, dir))) continue;
+    found.set(show, show);
+    // Named through a link: it is found under that name too.
+    const path = resolve(given);
+    if (path !== real) found.set(path, real);
+  }
+  return found;
 }
 
 // The MCP server's environment: its HOME is its workspace, so no default path points at the owner's home.
@@ -143,6 +176,22 @@ function existingDir(path: string | undefined): string | null {
     return statSync(real).isDirectory() ? real : null;
   } catch {
     return null;
+  }
+}
+
+function realOf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
   }
 }
 

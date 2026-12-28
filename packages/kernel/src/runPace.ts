@@ -17,14 +17,26 @@ export interface Pace {
   scale: number;
   /** What the model was last sent, to see how much of the next request is new to it. */
   sent: string[];
+  chat?: string;
 }
-export const createPace = (): Pace => ({ scale: 1, sent: [] });
+/** The last real count for each model, against the estimate. Kept while Faraday runs. */
+const countScale = new Map<string, number>();
+export const measuredScale = (model: string): number => countScale.get(model) ?? 1;
+/** What each chat last sent, so that the next message counts only what the model has not read. An engine drops an idle
+ *  model after five minutes, so an older one is forgotten. */
+const lastSent = new Map<string, { sent: string[]; at: number }>();
+const ENGINE_KEEPS_MS = 5 * 60_000;
+export const createPace = (model = "", chat = ""): Pace => {
+  const last = lastSent.get(`${chat}\n${model}`);
+  return { scale: measuredScale(model), sent: chat && last && Date.now() - last.at < ENGINE_KEEPS_MS ? last.sent : [], chat };
+};
 
 /** When to trim and how far down, in estimated tokens. A quarter of the window, 6,144 at most, stays free for the reply. */
-export function trimLimits(window: number, model: string, pace: Pace): { budget: number; target: number } {
+/** `deeper` trims further down, so that a long job trims less often and reads less again. */
+export function trimLimits(window: number, model: string, pace: Pace, deeper = false): { budget: number; target: number } {
   const budget = window - clamp(window * 0.25, 0, 6144);
   const speed = readSpeed.get(model);
-  const target = speed === undefined ? window * 0.4 : clamp(speed * REREAD_SECONDS, window * 0.3, window * 0.45);
+  const target = deeper ? window * 0.3 : speed === undefined ? window * 0.4 : clamp(speed * REREAD_SECONDS, window * 0.3, window * 0.45);
   return { budget: Math.floor(budget / pace.scale), target: Math.floor(target / pace.scale) };
 }
 
@@ -36,6 +48,7 @@ export function startCall(pace: Pace, model: string, messages: ModelMessage[], t
   let same = 0;
   while (same < now.length && now[same] === pace.sent[same]) same++;
   pace.sent = now;
+  if (pace.chat) lastSent.set(`${pace.chat}\n${model}`, { sent: now, at: Date.now() });
   const estimate = (same === 0 ? estimateTokens(toolText) : 0) + messages.slice(Math.max(0, same - 1)).reduce((sum, message) => sum + messageTokens(message), 0);
   const tokens = Math.round(estimate * pace.scale);
   const speed = readSpeed.get(model);
@@ -45,7 +58,10 @@ export function startCall(pace: Pace, model: string, messages: ModelMessage[], t
 /** Learns the real size and speed from the model's report. A count far from the estimate leaves out what was cached, so it is ignored. */
 export function endCall(pace: Pace, model: string, response: ModelResponse, estimate: number, newTokens: number): void {
   const scale = response.tokensIn / Math.max(1, estimate);
-  if (response.kind === "local" && estimate > 2000 && scale > 0.8 && scale < 1.6) pace.scale = Math.max(1, scale);
+  if (response.kind === "local" && estimate > 2000 && scale > 0.8 && scale < 1.6) {
+    pace.scale = Math.max(1, scale);
+    countScale.set(model, pace.scale);
+  }
   // Short reads are mostly start-up time and say little about speed.
   if (response.readMs && newTokens >= 2000) readSpeed.set(model, newTokens / (response.readMs / 1000));
 }
@@ -92,7 +108,8 @@ export function capRead(text: string, max: number): string {
   if (cut <= 0 || !next) return "";
   const foot = text.slice(text.lastIndexOf("\n[") + 1);
   const total = /of (\d+)/.exec(foot)?.[1];
-  return `${text.slice(0, cut)}\n[Cut here: line ${next[1]} is next${total ? `, of ${total}` : ""}. Go on with fs_read and offset ${next[1]}, or find a word with fs_search and this file as path.]`;
+  const about = /\. (The number and tab before each line .*?)\]/.exec(foot)?.[1];
+  return `${text.slice(0, cut)}\n[Cut here: line ${next[1]} is next${total ? `, of ${total}` : ""}. Go on with fs_read and offset ${next[1]}, or find a word with fs_search and this file as path.${about ? ` ${about}.` : ""}]`;
 }
 
 /** What the model gets for one file read, or null when this is not one. */

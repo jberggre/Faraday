@@ -1,12 +1,6 @@
 import type { FaradayEvent } from "@faraday/protocol";
 import { currentKey } from "./letIn.ts";
 
-declare global {
-  interface Window {
-    __FARADAY_PORT__?: number;
-  }
-}
-
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("authorization", `Bearer ${currentKey()}`);

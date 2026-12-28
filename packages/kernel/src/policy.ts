@@ -2,7 +2,9 @@
 // gets a verdict here before any handler runs.
 
 import { KEEPS_AFTER_CHAT } from "./remember.ts";
-import { relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import type { AccessMode, Action, ApprovalDecision, Grant, PolicyVerdict, RunMode, Workspace } from "@faraday/protocol";
 import { OWNER_ACT_KINDS, SHELL_TOOLS } from "@faraday/protocol";
 
@@ -46,10 +48,28 @@ export function isProtectedRead(path: string): boolean {
   return PROTECTED_READ_PATTERNS.some((re) => re.test(path.replaceAll("\\", "/")));
 }
 
-/** True for the files a run takes its own rules from: AGENTS.md or CLAUDE.md at the top, and .faraday/rules.md. */
+/** True for the files a run takes its own words from: AGENTS.md or CLAUDE.md, .faraday/rules.md and saved /commands. */
 export function isOwnRules(workspacePath: string, path: string): boolean {
   const inside = relative(workspacePath, resolve(workspacePath, path.replaceAll("\\", "/")));
-  return /^(AGENTS\.md|CLAUDE\.md|\.faraday(\/rules\.md)?)$/i.test(inside);
+  return /^(AGENTS\.md|CLAUDE\.md|\.faraday(\/(rules\.md|commands(\/.*)?))?)$/i.test(inside);
+}
+
+const STARTUP = /^(\.(bash(rc|_profile|_login|_logout|_aliases)|profile|z(shrc|shenv|profile|login)|xprofile|xinitrc|xsessionrc|pam_environment|gitconfig)|\.config\/(autostart|systemd\/user|environment\.d|fish|git|plasma-workspace\/env)(\/.*)?|\.local\/share\/systemd\/user(\/.*)?)$/;
+
+/** True for a file in the home folder that runs by itself at sign-in or in a new terminal, reached through links too. */
+export function isStartupFile(workspacePath: string, path: string): boolean {
+  const real = (file: string): string => {
+    try {
+      return realpathSync(file);
+    } catch {
+      // Not there yet: where its folder really is.
+      const parent = dirname(file);
+      return parent === file ? file : join(real(parent), basename(file));
+    }
+  };
+  const full = resolve(workspacePath, path);
+  const home = homedir();
+  return STARTUP.test(relative(home, full)) || STARTUP.test(relative(real(home), real(full)));
 }
 
 export function isProtectedWrite(path: string): boolean {
@@ -175,6 +195,11 @@ export function evaluateAction(action: Action, ctx: PolicyContext): PolicyVerdic
   // 4c. A run does not change the rules it follows unless the owner says yes to that. No setting or grant skips this.
   if ((action.kind === "write" || action.kind === "destructive") && files.some((file) => isOwnRules(ctx.workspace.path, file))) {
     return { verdict: "ask", code: "own_rules", reason: "This changes the rules Faraday follows in this project." };
+  }
+
+  // 4c2. A file that runs by itself at sign-in or in a new terminal, which matters when the project is a home folder.
+  if ((action.kind === "write" || action.kind === "destructive") && files.some((file) => isStartupFile(ctx.workspace.path, file))) {
+    return { verdict: "ask", code: "startup_file", reason: "This file runs by itself when you sign in or open a terminal, so what is written there runs outside the sandbox." };
   }
 
   // 4d. Handing work to an outside helper sends project content online and uses the owner's plan: a yes every time.

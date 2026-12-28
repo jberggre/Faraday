@@ -1,20 +1,24 @@
 // Proactive help: the scan timer, the limits on how often Faraday speaks up or drafts unasked, and the owner's answers
 // on the Today card. The server calls the routes only after the token check. State is one WeakMap entry per service.
 // Only the local model is ever used here. Limits are counted in code, never left to the model.
-import { existsSync, rmSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type { FaradayService } from "@faraday/kernel";
+import { hasReadMail, type FaradayService } from "@faraday/kernel";
+import { speedOn } from "../../../packages/kernel/src/modelProfile.ts";
 import { notice } from "./notify.ts";
 import type { Workspace } from "@faraday/protocol";
 // Relative imports: the suggestions folder is not in the package index.
 import { confineWorkspace } from "@faraday/sys";
-import { applyDraft, draftWork, isDraftDir, makeDraft, showDraft, type CodeRunner, type DraftDeps } from "../../../packages/kernel/src/suggestions/drafts.ts";
+import { applyDraft, draftsRoot, draftWork, isDraftDir, makeDraft, showDraft, type CodeRunner, type DraftDeps } from "../../../packages/kernel/src/suggestions/drafts.ts";
+import { currentFacts } from "../../../packages/kernel/src/factPick.ts";
 import { waitForGpuTurn } from "../../../packages/kernel/src/gpuTurns.ts";
 import { isStepLimitError } from "../../../packages/kernel/src/stepLimit.ts";
 import { assertMaySend, isLocalModel } from "../../../packages/kernel/src/reach.ts";
 import { lookWithOllama } from "../../../packages/kernel/src/imageCheck.ts";
 import { dataDisks, documentFacts, OPEN_TEST, FACTS_PER_SCAN, isFileKey, readDocument, sharedRules, type DocumentRules } from "../../../packages/kernel/src/suggestions/documents.ts";
+import { alreadyOffered, INSTANT, kindIsQuiet, readyIdeas, RULE_MADE, writeReady, type Reminder } from "../../../packages/kernel/src/suggestions/ready.ts";
+import { applyTidy, downloadsFolder, sizeText, undoTidy, type Moved, type TidyPlan } from "../../../packages/kernel/src/suggestions/tidy.ts";
 import { findIdeas, subjectKeys } from "../../../packages/kernel/src/suggestions/ideas.ts";
 import { collectFacts, localDay, readCommand, type Exec } from "../../../packages/kernel/src/suggestions/sources.ts";
 import { SuggestionStore } from "../../../packages/kernel/src/suggestions/suggestionStore.ts";
@@ -33,6 +37,8 @@ export interface SuggestionOptions {
   rules?: DocumentRules;
   /** Where to look for files. */
   roots?: string[];
+  /** The Downloads folder. */
+  downloads?: string;
 }
 
 export interface SuggestionRouteResult {
@@ -67,6 +73,10 @@ const RESTART_NOTE = "Faraday restarted before this draft was finished. You can 
 
 /** Off in a new install until the owner turns it on. */
 const ASK_FIRST: SourceId[] = ["documents"];
+/** Added after installs already had a database, so it is on only once the owner has turned it on. */
+const OPT_IN: SourceId[] = ["downloads"];
+/** How long a used suggestion keeps its Undo button on the page. */
+const UNDO_MS = 7 * DAY_MS;
 
 const states = new WeakMap<FaradayService, State>();
 
@@ -114,6 +124,13 @@ function startJob(service: FaradayService, state: State, heedStop: boolean): Job
 /** The helper's own model. It did best in the tests on the owner's computer, and a larger main model took up to 13 minutes a call. */
 const HELPER_MODEL = "gemma4:12b";
 
+/** The helper's model. With "helper-model" on for the main model it is that one, so no second model is loaded. */
+export async function helperAdapter(service: FaradayService) {
+  const models = service.config.config.models;
+  const main = speedOn(models, models.localModel, "helper-model");
+  return (await service.gateway.resolve("private", true, main ? undefined : HELPER_MODEL)).adapter;
+}
+
 /** The local model only. */
 function localChat(service: FaradayService, state: State, heedStop: boolean, signal: AbortSignal): Chat {
   return async (messages) => {
@@ -121,7 +138,7 @@ function localChat(service: FaradayService, state: State, heedStop: boolean, sig
     // The signal follows the switch within half a second. Asking here closes that gap.
     if (heedStop && service.autonomyState().stopped) throw new Error("Stopped by the STOP switch.");
     if (state.options.chat) return state.options.chat(messages);
-    const { adapter } = await service.gateway.resolve("private", true, HELPER_MODEL);
+    const adapter = await helperAdapter(service);
     if (adapter.kind !== "local" || !isLocalModel(adapter)) throw new Error("The local model is not available right now.");
     assertMaySend(adapter, messages);
     // Image renders go first. Closing Faraday or turning STOP on ends the wait.
@@ -187,15 +204,25 @@ function isPrivateIdea(service: FaradayService, card: Suggestion): boolean {
 
 /** Kinds of work Faraday can draft before being asked. All off until the owner turns one on, because a poor draft costs trust. */
 const AUTO_DRAFTS: Array<{ id: Maker; label: string }> = [
-  { id: "files", label: "Written guides and settings files" },
+  { id: "files", label: "Written guides and settings files (often need fixing)" },
   { id: "code", label: "Changes to a project, in a separate copy" },
-  { id: "design", label: "Designs to 3D print" },
+  { id: "design", label: "Designs to 3D print (rarely ready as they are)" },
+  { id: "message", label: "Replies and follow-up messages from your files" },
+];
+const AUTO_QUIET: Array<{ id: Maker; label: string }> = [
+  { id: "tidy", label: "tidying" },
+  { id: "reminder", label: "reminders" },
+  { id: "list", label: "lists of open things" },
+  { id: "message", label: "messages" },
 ];
 const autoDraftKinds = (store: SuggestionStore) => new Set(store.readJson<Maker[]>("auto_draft_kinds", []));
 
 const outFolder = (state: State) => state.options.outDir ?? join(homedir(), "Faraday Drafts");
 
-const offSources = (store: SuggestionStore) => new Set(store.readJson<SourceId[]>("sources_off", []));
+const offSources = (store: SuggestionStore) => {
+  const on = new Set(store.readJson<SourceId[]>("sources_on", []));
+  return new Set<SourceId>([...store.readJson<SourceId[]>("sources_off", []), ...OPT_IN.filter((id) => !on.has(id))]);
+};
 
 function saveScan(state: State, outcome: ScanResult["outcome"], detail: string): void {
   state.store.setMeta("last_scan", JSON.stringify({ at: clock(state).getTime(), outcome, detail } satisfies ScanResult));
@@ -230,18 +257,64 @@ async function fileFacts(service: FaradayService, state: State, chat: Chat, sign
   });
 }
 
+/** Saved facts that still hold, newest first. One that a newer fact replaced is not acted on. */
+const heldFacts = (service: FaradayService, most: number) => currentFacts(service.store.listFacts(2000)).slice(0, most);
+
+/** What the rules offer, with its draft already made where code can make it. Returns how many were added. */
+async function offerReady(service: FaradayService, state: State, off: ReadonlySet<SourceId>, now: Date): Promise<number> {
+  const { store } = state;
+  const at = now.getTime();
+  const rules = rulesFor(service, state);
+  const ideas = await readyIdeas({
+    now,
+    home: homedir(),
+    files: off.has("documents") ? [] : store.files.list(),
+    facts: off.has("facts") ? [] : heldFacts(service, 200).map((f) => ({ id: f.id, text: f.text })),
+    downloads: off.has("downloads") ? null : (state.options.downloads ?? downloadsFolder()),
+    allowed: (path) => rules.verdict(path) === "ok",
+    reminders: service.store.listJobs().filter((job) => job.kind === "reminder").map((job) => job.prompt),
+  });
+  // One whose reason has gone, such as a date now past or a folder already tidied, is taken back.
+  const still = new Set(ideas.map((i) => i.card.topic));
+  for (const s of store.list()) {
+    if (!RULE_MADE.has(s.maker) || !["proposed", "failed", "ready"].includes(s.status) || still.has(s.topic)) continue;
+    if (s.maker === "message" && s.status === "ready") continue;
+    if (isDraftDir(service.dataDir, s.draftDir)) rmSync(s.draftDir, { recursive: true, force: true });
+    store.update(s.id, { status: "expired", draftDir: null, note: "This is no longer the case.", updatedAt: at });
+  }
+  let added = 0;
+  for (const idea of ideas) {
+    const past = store.list();
+    const today = localDay(now);
+    if (past.filter((s) => localDay(new Date(s.createdAt)) === today).length >= MAX_NEW_PER_DAY || past.filter((s) => WAITING.has(s.status)).length >= MAX_WAITING) break;
+    if (alreadyOffered(idea.card.topic, past, at) || kindIsQuiet(idea.card.maker, past, at)) continue;
+    let card = idea.card;
+    if (INSTANT.has(card.maker)) {
+      const dir = join(draftsRoot(service.dataDir), `${card.maker}-${card.id.slice(0, 8)}`);
+      mkdirSync(dir, { recursive: true });
+      writeReady(dir, idea.files);
+      card = { ...card, status: "ready", draftDir: dir };
+    }
+    store.add(card);
+    added += 1;
+  }
+  return added;
+}
+
 /** One look around: collect facts, retire ideas that are no longer true, think, and keep the best new ones. */
 async function scan(service: FaradayService, state: State, signal: AbortSignal): Promise<void> {
   const { store } = state;
   const now = clock(state);
   const at = now.getTime();
   const off = offSources(store);
+  // What a chat said after reading mail can carry a stranger's words, so ideas are never made from it.
+  const sessions = service.store.listSessions(60).filter((session) => !hasReadMail(service.store, session.id));
   const facts = await collectFacts(
     {
       exec: state.options.exec ?? readCommand,
       now,
       workspaces: service.store.listWorkspaces(),
-      sessions: service.store.listSessions(60),
+      sessions,
       runs: service.store.listRuns(300),
       expiredApprovals: service.store.listApprovals("expired", 100).filter((a) => a.createdAt * 1000 > at - 14 * DAY_MS).length,
       dataDir: service.dataDir,
@@ -250,21 +323,24 @@ async function scan(service: FaradayService, state: State, signal: AbortSignal):
   );
   const chat = localChat(service, state, true, signal);
   const files = off.has("documents") ? [] : await fileFacts(service, state, chat, signal, now);
+  // Fixed rules first: they need no model, so they are kept even if the model then fails.
+  const offered = await offerReady(service, state, off, now);
+  if (offered > 0) notice(service, "suggestion");
   const seen = new Set([...facts, ...files].map((f) => f.key));
   for (const s of store.list()) {
-    if (!["proposed", "failed"].includes(s.status) || subjectKeys(s.factKeys).some((key) => seen.has(key))) continue;
+    if (RULE_MADE.has(s.maker) || !["proposed", "failed"].includes(s.status) || subjectKeys(s.factKeys).some((key) => seen.has(key))) continue;
     store.update(s.id, { status: "expired", note: "This is no longer the case.", updatedAt: at });
   }
-  if (facts.length + files.length === 0) return saveScan(state, "nothing", "There was nothing to look at.");
+  if (facts.length + files.length === 0) return saveScan(state, offered > 0 ? "ideas" : "nothing", offered > 0 ? `Found ${offered} new way(s) to help.` : "There was nothing to look at.");
 
   const past = store.list();
   const today = localDay(now);
   const newToday = past.filter((s) => localDay(new Date(s.createdAt)) === today).length;
   const waiting = past.filter((s) => WAITING.has(s.status)).length;
   const room = Math.min(MAX_NEW_PER_DAY - newToday, MAX_WAITING - waiting);
-  if (room <= 0) return saveScan(state, "skipped", "There are already enough suggestions waiting for you.");
+  if (room <= 0) return saveScan(state, offered > 0 ? "ideas" : "skipped", offered > 0 ? `Found ${offered} new way(s) to help.` : "There are already enough suggestions waiting for you.");
 
-  const profile = off.has("facts") ? [] : service.store.listFacts(50).map((f) => f.text);
+  const profile = off.has("facts") ? [] : heldFacts(service, 50).map((f) => f.text);
   const ideas = await findIdeas(chat, { facts, profile, past, today }, at);
   // The files get a pass of their own. So nothing from a personal file can end up, unmarked, in an idea about something
   // else, and a file that tries to steer Faraday cannot touch the other ideas.
@@ -275,8 +351,9 @@ async function scan(service: FaradayService, state: State, signal: AbortSignal):
     ideas.sort((a, b) => b.score - a.score);
   }
   for (const idea of ideas.slice(0, room)) store.add(idea);
-  const kept = Math.min(ideas.length, room);
-  if (kept > 0) notice(service, "suggestion");
+  const added = Math.min(ideas.length, room);
+  if (added > 0) notice(service, "suggestion");
+  const kept = added + offered;
   saveScan(state, kept > 0 ? "ideas" : "nothing", kept > 0 ? `Found ${kept} new way(s) to help.` : "Looked around and found nothing worth interrupting you for.");
 }
 
@@ -301,7 +378,7 @@ function errorText(error: unknown, signal: AbortSignal): string {
 }
 
 /** Makes one draft and writes the outcome to the card. `asked` is false when Faraday starts it on its own. */
-async function runDraft(service: FaradayService, state: State, card: Suggestion, asked: boolean, change = ""): Promise<void> {
+async function runDraft(service: FaradayService, state: State, card: Suggestion, asked: boolean, change = "", answer = ""): Promise<void> {
   state.busy = "draft";
   // An owner's own request still works while STOP is on. Turning STOP on during a draft ends it.
   const stoppedBefore = service.autonomyState().stopped;
@@ -320,8 +397,8 @@ async function runDraft(service: FaradayService, state: State, card: Suggestion,
     signal: job.signal,
   };
   try {
-    const profile = offSources(state.store).has("facts") ? [] : service.store.listFacts(50).map((f) => f.text);
-    const result = await (state.options.makeDraft ?? makeDraft)(deps, card, profile, change);
+    const profile = offSources(state.store).has("facts") ? [] : heldFacts(service, 50).map((f) => f.text);
+    const result = await (state.options.makeDraft ?? makeDraft)(deps, card, profile, change, answer);
     if (state.abort.signal.aborted) return;
     state.store.update(card.id, { status: "ready", draftDir: result.dir, sessionId: result.sessionId, note: result.note, updatedAt: clock(state).getTime() });
     notice(service, "draft");
@@ -411,6 +488,8 @@ function listBody(service: FaradayService, state: State): SuggestionRouteResult 
     busy: state.busy,
     sources: SOURCES.map((s) => ({ ...s, on: !off.has(s.id) })),
     autoDrafts: AUTO_DRAFTS.map((kind) => ({ ...kind, on: autoDraftKinds(state.store).has(kind.id) })),
+    used: state.store.list().filter((s) => s.status === "used" && state.store.readJson<Undo | null>(`undo:${s.id}`, null) !== null && clock(state).getTime() - s.updatedAt < UNDO_MS).map((s) => ({ id: s.id, title: s.title, note: s.note })),
+    quiet: AUTO_QUIET.filter((kind) => kindIsQuiet(kind.id, state.store.list(), clock(state).getTime())).map((kind) => kind.label),
     proposedFacts: state.store.getMeta("facts_confirmed") === "1" ? [] : proposedFacts(service),
   });
 }
@@ -427,10 +506,12 @@ function saveFacts(service: FaradayService, state: State, body: Record<string, u
 function setSource(state: State, body: Record<string, unknown>): SuggestionRouteResult {
   const source = SOURCES.find((s) => s.id === body.id);
   if (!source || typeof body.on !== "boolean") return fail(400, "Name a source and whether it is on.");
-  const off = offSources(state.store);
-  if (body.on) off.delete(source.id);
-  else off.add(source.id);
+  const off = new Set(state.store.readJson<SourceId[]>("sources_off", []));
+  const on = new Set(state.store.readJson<SourceId[]>("sources_on", []));
+  (body.on ? off.delete(source.id) : off.add(source.id));
+  (body.on ? on.add(source.id) : on.delete(source.id));
   state.store.setMeta("sources_off", JSON.stringify([...off]));
+  state.store.setMeta("sources_on", JSON.stringify([...on]));
   if (source.id === "documents" && !body.on) state.store.files.forget(state.store.files.list().map((f) => f.path));
   return ok({});
 }
@@ -445,17 +526,60 @@ function setAutoDraft(state: State, body: Record<string, unknown>): SuggestionRo
   return ok({});
 }
 
+type Undo = { kind: "tidy"; moved: Moved[] } | { kind: "reminder"; jobId: string };
+
+/** Does what a rule-made draft says. Only after Use it, only what the preview listed, and it can be undone. */
+async function useRuleDraft(service: FaradayService, state: State, card: Suggestion, dir: string): Promise<string> {
+  const read = <T>(name: string): T => JSON.parse(readFileSync(join(dir, name), "utf8")) as T;
+  if (card.maker === "reminder") {
+    const reminder = read<Reminder>("reminder.json");
+    if (reminder.at * 1000 <= clock(state).getTime()) throw new Error("That day has passed, so there is nothing to remind you of.");
+    const job = service.scheduler.createJob({ kind: "reminder", title: reminder.text.slice(0, 80), prompt: reminder.text, schedule: { kind: "once", at: reminder.at }, access: "ask", mode: "ask", route: "private" });
+    state.store.setMeta(`undo:${card.id}`, JSON.stringify({ kind: "reminder", jobId: job.id } satisfies Undo));
+    return "Reminder set. It is on the Automate page.";
+  }
+  const plan = read<TidyPlan>("plan.json");
+  if (plan.folder !== (state.options.downloads ?? downloadsFolder())) throw new Error("The Downloads folder has changed since this was prepared.");
+  const rules = rulesFor(service, state);
+  const { moved, left, into } = await applyTidy(plan, localDay(clock(state)), (path) => rules.verdict(path) === "ok");
+  if (moved.length === 0) throw new Error("Those files have all changed or gone, so nothing was moved.");
+  state.store.setMeta(`undo:${card.id}`, JSON.stringify({ kind: "tidy", moved } satisfies Undo));
+  const bytes = plan.moves.filter((m) => moved.some((done) => basename(done.from) === m.name)).reduce((sum, m) => sum + m.size, 0);
+  return `Moved ${moved.length} file(s), ${sizeText(bytes)}, into "${basename(into)}".${left ? ` ${left} had changed, so they stayed.` : ""}`;
+}
+
+function undo(service: FaradayService, state: State, card: Suggestion): SuggestionRouteResult {
+  const saved = state.store.readJson<Undo | null>(`undo:${card.id}`, null);
+  if (card.status !== "used" || !saved) return fail(409, "There is nothing to undo.");
+  let message: string;
+  if (saved.kind === "reminder") {
+    service.scheduler.deleteJob(saved.jobId);
+    message = "The reminder was removed.";
+  } else {
+    const { back, left } = undoTidy(saved.moved);
+    message = `Put ${back} file(s) back.${left ? ` ${left} could not be put back: moved or renamed since.` : ""}`;
+  }
+  state.store.setMeta(`undo:${card.id}`, "null");
+  state.store.update(card.id, { note: message, updatedAt: clock(state).getTime() });
+  return ok({ message });
+}
+
 async function answer(service: FaradayService, state: State, card: Suggestion, action: string, body: Record<string, unknown>): Promise<SuggestionRouteResult | null> {
   const { store } = state;
   const at = clock(state).getTime();
   const hasDraft = isDraftDir(service.dataDir, card.draftDir);
+  if (action === "undo") return undo(service, state, card);
+  if (action === "change" && INSTANT.has(card.maker)) return fail(409, "This one cannot be changed. Press No thanks if it is not what you want.");
   if (action === "accept" || action === "change") {
+    // Asked here too, so the card stays as it is when the answer is missing.
+    if (action === "accept" && card.topic.startsWith("message:reply:") && !(typeof body.text === "string" && body.text.trim()) && !hasDraft) return fail(400, "Say in a few words what you want to answer.");
     const change = action === "change" && typeof body.text === "string" ? body.text.trim().slice(0, 2000) : "";
     if (action === "change" && !change) return fail(400, "Say what should be different.");
     if (state.busy) return fail(409, state.busy === "scan" ? "Faraday is looking around right now. Try again in a few minutes." : "Faraday is already making a draft. Try again when it is done.");
     const claimed = store.claim(card.id, action === "accept" ? ["proposed", "failed"] : ["ready"]);
     if (!claimed) return fail(409, "This suggestion has already moved on. Refresh the page.");
-    void runDraft(service, state, claimed, true, change).catch(() => undefined);
+    const said = action === "accept" && typeof body.text === "string" ? body.text.trim().slice(0, 500) : "";
+    void runDraft(service, state, claimed, true, change, said).catch(() => undefined);
     return { status: 202, body: { ok: true, suggestion: claimed } };
   }
   if (card.status === "drafting") return fail(409, "A draft is being made. Wait for it to finish.");
@@ -463,7 +587,16 @@ async function answer(service: FaradayService, state: State, card: Suggestion, a
   if (action === "later") return ok({ suggestion: store.update(card.id, { status: "snoozed", snoozedUntil: at + SNOOZE_MS, updatedAt: at }) });
   if (action === "use") {
     if (card.status !== "ready" || !hasDraft) return fail(409, "There is no finished draft to use.");
-    const note = await applyDraft(card, card.draftDir as string, outFolder(state));
+    const acts = card.maker === "tidy" || card.maker === "reminder";
+    // Taken before the first step, so two presses cannot act twice.
+    if (acts && !store.claim(card.id, ["ready"])) return fail(409, "This suggestion has already moved on. Refresh the page.");
+    let note: string;
+    try {
+      note = acts ? await useRuleDraft(service, state, card, card.draftDir as string) : await applyDraft(card, card.draftDir as string, outFolder(state));
+    } catch (error) {
+      if (acts) store.update(card.id, { status: "ready", note: error instanceof Error ? error.message : String(error), updatedAt: at });
+      throw error;
+    }
     return ok({ suggestion: store.update(card.id, { status: "used", note, updatedAt: at }), message: note });
   }
   if (action === "discard" || action === "never") {

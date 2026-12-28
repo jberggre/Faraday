@@ -2,6 +2,8 @@
 // the old Textual console: black backdrop, cyan accent, amber warning, blue and
 // orange eye.
 
+import { columns, takeColumns } from "./text.ts";
+
 export type ColorDepth = "truecolor" | "256" | "16" | "plain";
 
 export const PALETTE = {
@@ -98,12 +100,12 @@ export function stripAnsi(text: string): string {
 }
 
 export function visibleWidth(text: string): number {
-  return [...stripAnsi(text)].length;
+  return columns(stripAnsi(text));
 }
 
 export function padAnsi(text: string, width: number, align: "left" | "right" | "center" = "left"): string {
   const clean = stripAnsi(text);
-  const len = [...clean].length;
+  const len = columns(clean);
   if (len >= width) return truncateAnsi(text, width);
   const gap = width - len;
   if (align === "right") return `${" ".repeat(gap)}${text}`;
@@ -120,9 +122,8 @@ export function truncateAnsi(text: string, width: number, ellipsis = "…"): str
   // Keep ANSI styling simple: truncate the plain text and re-apply no partial
   // escape sequences. Callers style after truncation when colour matters.
   const clean = stripAnsi(text);
-  const chars = [...clean];
-  if (width <= 1) return chars.slice(0, width).join("");
-  return `${chars.slice(0, width - 1).join("")}${ellipsis}`;
+  if (width <= 1) return takeColumns(clean, width);
+  return `${takeColumns(clean, width - 1)}${ellipsis}`;
 }
 
 export function wrapPlain(text: string, width: number): string[] {
@@ -137,7 +138,7 @@ export function wrapPlain(text: string, width: number): string[] {
     let line = "";
     for (const word of words) {
       if (!word) continue;
-      if (line.length + word.length <= max) {
+      if (columns(line) + columns(word) <= max) {
         line += word;
         continue;
       }
@@ -145,11 +146,12 @@ export function wrapPlain(text: string, width: number): string[] {
         out.push(line.trimEnd());
         line = "";
       }
-      if (word.length > max) {
+      if (columns(word) > max) {
         let rest = word;
-        while (rest.length > max) {
-          out.push(rest.slice(0, max));
-          rest = rest.slice(max);
+        while (columns(rest) > max) {
+          const part = takeColumns(rest, max);
+          out.push(part);
+          rest = rest.slice(part.length);
         }
         line = rest;
       } else {

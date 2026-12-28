@@ -6,8 +6,8 @@ import { ApprovalCard } from "../ApprovalCard.tsx";
 import type { NotifyFn } from "../types.ts";
 import { Badge, Button, Card, EmptyState, Icon, SectionHeader, fmtDateTime, statusTone, timeAgo } from "../ui.tsx";
 import { HarnessSettingsPanel } from "../HarnessPanels.tsx";
+import { UpdateCard } from "../UpdateCard.tsx";
 import { ModelsTab } from "../setup/ModelsTab.tsx";
-import type { CompanionAdvice } from "../Tutor.tsx";
 
 const ACCESS_COPY: Record<AccessMode, { title: string; text: string }> = {
   ask: { title: "Ask first", text: "Every write, shell command, network call and external action waits for your approval." },
@@ -47,8 +47,6 @@ export function ControlPage({
   updatePreferences,
   requestFullAccess,
   openWizard,
-  advice = "app",
-  setAdvice,
   initialTab = "general",
 }: {
   state: BootstrapState;
@@ -57,8 +55,6 @@ export function ControlPage({
   updatePreferences: (patch: Record<string, unknown>, confirmFull?: string) => Promise<void>;
   requestFullAccess: () => void;
   openWizard?: () => void;
-  advice?: CompanionAdvice;
-  setAdvice?: (next: CompanionAdvice) => void;
   initialTab?: SettingsTab;
 }) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -236,6 +232,8 @@ export function ControlPage({
           </button>
         ))}
       </div>
+
+      {(general || tab === "agent") && <UpdateCard notify={notify} />}
 
       {tab === "agent" && <HarnessSettingsPanel state={state} refresh={refresh} notify={notify} />}
       {tab === "models" && <ModelsTab onOpenWizard={() => openWizard?.()} />}
@@ -556,7 +554,7 @@ export function ControlPage({
               <div className="fa-switch-row">
                 <div>
                   <strong>Reduced motion</strong>
-                  <p className="fa-small-note">Stops the presence orb and ambient motion.</p>
+                  <p className="fa-small-note">Stops ambient motion.</p>
                 </div>
                 <button
                   type="button"
@@ -569,23 +567,6 @@ export function ControlPage({
                   <span className="fa-toggle-dot" />
                 </button>
               </div>
-              <label className="fa-field">
-                <span>Presence companion</span>
-                <select value={prefs.companion} onChange={(e) => void savePreferences({ companion: e.target.value })}>
-                  <option value="nebula">Nebula (Faraday's eye)</option>
-                  <option value="sparky">Sparky (the sun-buddy)</option>
-                  <option value="vesper">Vesper (the owl)</option>
-                </select>
-              </label>
-              <label className="fa-field">
-                <span>Companion advice</span>
-                <select value={advice} onChange={(e) => setAdvice?.(e.target.value as CompanionAdvice)}>
-                  <option value="off">Off</option>
-                  <option value="app">App tips</option>
-                  <option value="code">Code tips</option>
-                </select>
-              </label>
-              <p className="fa-small-note">The companion roams the screen on its own, follows your cursor and now and then says something. Advice picks what it talks about.</p>
               <div className="fa-switch-row">
                 <div>
                   <strong>Guided tutor notes</strong>
@@ -613,6 +594,7 @@ export function ControlPage({
               <div><span className="fa-kv-label">Detail</span><span className="fa-small">{state.server.sandbox.detail}</span></div>
             </div>
             <p className="fa-small-note">Autonomous mode stays off if the sandbox check fails. Changes to files run inside the sandbox; read-only tools do not.</p>
+            <p className="fa-small-note">What the sandbox does not cover: programs you start yourself run as you and can read Faraday's key. A command can read a project's git history, so a password committed once is still there after the file is deleted: change that password. If the project is your home folder, a command can change startup files such as .bashrc; pick a narrower folder.</p>
             <Button variant="subtle" size="sm" onClick={() => void proveSandbox()} disabled={busy === "sandbox"}>
               <Icon name="shield" size={14} /> {busy === "sandbox" ? "Testing…" : "Test sandbox now"}
             </Button>

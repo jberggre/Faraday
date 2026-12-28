@@ -177,7 +177,7 @@ function hashDeviceToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
 }
 
-export function createPairing(ctx: RegistryContext, name: string, kind: DeviceRecord["kind"] = "phone"): { device: DeviceRecord; token: string; note: string } {
+export function createPairing(ctx: RegistryContext, name: string, kind: DeviceRecord["kind"] = "phone", login?: string): { device: DeviceRecord; token: string; note: string } {
   const devices: DeviceShape[] = defaultDevices(ctx.store).map((d) => ({ ...d }));
   const token = randomBytes(24).toString("base64url");
   const device: DeviceShape = {
@@ -189,6 +189,7 @@ export function createPairing(ctx: RegistryContext, name: string, kind: DeviceRe
     revoked: false,
     tokenPreview: `${token.slice(0, 4)}…${token.slice(-4)}`,
     tokenHash: hashDeviceToken(token),
+    ...(login ? { login } : {}),
   };
   devices.push(device);
   saveDevices(ctx, devices);
@@ -217,10 +218,19 @@ export function verifyDeviceToken(ctx: RegistryContext, token: string): DeviceRe
   return null;
 }
 
+/** Notes that a device was used. Written at most once a minute. */
+export function touchDevice(ctx: RegistryContext, id: string): void {
+  const devices = listDevices(ctx);
+  const device = devices.find((item) => item.id === id);
+  if (!device || nowUnix() - (device.lastSeenAt ?? 0) < 60) return;
+  device.lastSeenAt = nowUnix();
+  saveDevices(ctx, devices);
+}
+
 export function revokeDevice(ctx: RegistryContext, id: string): DeviceRecord[] {
   const devices = listDevices(ctx).map((device) => (device.id === id ? { ...device, revoked: true } : device));
   saveDevices(ctx, devices);
-  ctx.audit("device.revoke", `Revoked device ${id}`, {});
+  if (devices.some((device) => device.id === id)) ctx.audit("device.revoke", `Revoked device ${id}`, {});
   return devices;
 }
 
@@ -262,5 +272,6 @@ export function createRegistryApi(ctx: RegistryContext) {
     createPairing: bindCtx(ctx, createPairing),
     verifyDeviceToken: bindCtx(ctx, verifyDeviceToken),
     revokeDevice: bindCtx(ctx, revokeDevice),
+    touchDevice: bindCtx(ctx, touchDevice),
   };
 }

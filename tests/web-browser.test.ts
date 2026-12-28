@@ -449,14 +449,17 @@ test("in a run: off until switched on, sends ask even with Full access, and a si
   assert.ok(signed.answers[0].startsWith(PERSONAL_MARK));
 });
 
-test("while the owner has the window the site can send, and afterwards it is theirs and closed again", { skip: skip || (process.env.DISPLAY ? false : "needs a display") }, async (t) => {
+// A real (not headless) window, drawn nowhere so it never appears on anyone's desktop. FARADAY_TEST_WINDOW=1 shows it.
+const offScreen = process.env.FARADAY_TEST_WINDOW ? [] : ["--ozone-platform=headless"];
+
+test("while the owner has the window the site can send, and afterwards it is theirs and closed again", { skip: skip || (process.env.FARADAY_TEST_WINDOW && !process.env.DISPLAY ? "needs a display" : false) }, async (t) => {
   const sites = await testSites({
     "shop.test/": `<a href="/login">Sign in</a>`,
     "shop.test/login": `<p>form</p><script>setInterval(()=>fetch('/session',{method:'POST',body:'owner'}).catch(()=>{}),300)</script>`,
     "shop.test/session": "ok",
   });
   const dataDir = mkdtempSync(join(tmpdir(), "faraday-browser-test-"));
-  const browser = new WebBrowser({ dataDir, ...sites.options, headless: false });
+  const browser = new WebBrowser({ dataDir, ...sites.options, headless: false, extraArgs: offScreen });
   t.after(async () => {
     await browser.close();
     await sites.close();
@@ -476,4 +479,17 @@ test("while the owner has the window the site can send, and afterwards it is the
   await pause(1500);
   assert.equal(posts(), after, "and nothing afterwards");
   await browser.openForOwner();
+});
+
+test("the window opened for signing in says what to do in it", { skip }, async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "faraday-browser-test-"));
+  const browser = new WebBrowser({ dataDir, headless: true });
+  t.after(async () => {
+    await browser.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  await browser.openForOwner();
+  const page = (browser as unknown as { page: { url(): string; innerText(selector: string): Promise<string> } }).page;
+  assert.equal(page.url(), "about:blank", "still a page no site can have written");
+  assert.match(await page.innerText("body"), /address bar at the top/);
 });

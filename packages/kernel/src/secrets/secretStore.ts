@@ -1,10 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Secrets live in one file inside the Faraday data folder. The file is 0600 and
 // is only ever read by this class; no route or log should return a stored value.
 const FILE_NAME = "secrets.json";
 const MAX_VALUE_BYTES = 4 * 1024;
+const COPY_PREFIX = `${FILE_NAME}.corrupt-`;
+const COPY_DAYS = 30;
 
 type SecretMap = Record<string, string>;
 
@@ -63,6 +65,7 @@ export class SecretStore {
   }
 
   private read(): SecretMap {
+    this.dropCopies(Date.now() - COPY_DAYS * 86_400_000);
     if (!existsSync(this.file)) return {};
     let parsed: unknown;
     try {
@@ -80,15 +83,31 @@ export class SecretStore {
     return map;
   }
 
+  // A damaged copy holds keys in plain text, so it does not stay for good.
+  private dropCopies(olderThan: number): void {
+    try {
+      for (const name of readdirSync(this.dir)) {
+        const path = join(this.dir, name);
+        if (name.startsWith(COPY_PREFIX) && statSync(path).mtimeMs < olderThan) rmSync(path, { force: true });
+      }
+    } catch {
+      // no folder yet
+    }
+  }
+
   // A corrupt or empty file is treated as no secrets. It is renamed rather than
-  // deleted so nothing the owner saved is lost.
+  // deleted so what the owner saved can be got back, for 30 days. Only the latest is kept.
   private setAsideCorrupt(): SecretMap {
     const stamp = Math.floor(Date.now() / 1000);
     let target = `${this.file}.corrupt-${stamp}`;
     for (let n = 1; existsSync(target); n += 1) {
       target = `${this.file}.corrupt-${stamp}-${n}`;
     }
+    this.dropCopies(Infinity);
     renameSync(this.file, target);
+    chmodSync(target, 0o600);
+    // The 30 days count from now, not from when the file was last written.
+    utimesSync(target, new Date(), new Date());
     return {};
   }
 

@@ -19,13 +19,17 @@ const TERMINALS: Array<[string, string[]]> = [
   ["xterm", ["-e"]],
 ];
 
+/** Antigravity would keep its sign-in in the desktop's password keyring, which a shut-in program cannot reach. Pointed at
+ *  a keyring that is not there, it tries, fails and uses a file in its own folder. The sign-in window, the check and every
+ *  job must all set this same value: with nothing set, or with "disabled:" inside the sandbox, it looks in another place
+ *  and asks for a sign-in again. */
+export const AGY_KEYRING_OFF = { DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/faraday-no-keyring" } as const;
+
 /** The program line for the window. The home folder and PATH are passed on, because a terminal that is already open
  *  would otherwise give the program its own. */
 export function signInCommand(id: LinkId, binary: string, env: { HOME?: string; PATH?: string }, folder: string): string[] {
   const set = [`HOME=${env.HOME ?? ""}`, `PATH=${env.PATH ?? ""}`];
-  // Antigravity would keep its sign-in in the desktop's password keyring, which a shut-in program cannot reach. Without
-  // the keyring it uses a file in its own folder, which is where Faraday's shut-in runs can read it.
-  if (id === "agy") set.push("DBUS_SESSION_BUS_ADDRESS=disabled:");
+  if (id === "agy") set.push(...Object.entries(AGY_KEYRING_OFF).map(([key, value]) => `${key}=${value}`));
   const program = id === "claude" ? [binary, "auth", "login"] : [binary];
   // A fresh empty folder, so nothing of the owner's is what the program first looks at.
   // The script leaves its process number behind so Cancel can close the window, and does nothing if Cancel came first.

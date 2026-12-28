@@ -1,4 +1,4 @@
-// Reminders that have come due, at the top of every page until the owner says they have seen them.
+// Reminders that have come due, and what watches have seen, at the top of every page until the owner says they have seen them.
 import { useEffect } from "react";
 import type { BootstrapState } from "@faraday/protocol";
 import { apiPatch } from "./api.ts";
@@ -8,7 +8,7 @@ import { Button } from "./ui.tsx";
 export function DueReminders({ state, refresh, notify }: { state: BootstrapState; refresh: () => Promise<void>; notify: NotifyFn }) {
   const reminders = state.jobs.filter((job) => job.kind === "reminder");
   const due = reminders.filter((job) => job.lastStatus === "due");
-  const waiting = reminders.some((job) => job.enabled);
+  const waiting = reminders.some((job) => job.enabled) || state.jobs.some((job) => job.kind === "watch" && job.enabled);
 
   // A reminder coming due sends no live event, so the page looks again while one is waiting.
   useEffect(() => {
@@ -26,9 +26,20 @@ export function DueReminders({ state, refresh, notify }: { state: BootstrapState
     }
   };
 
-  if (due.length === 0) return null;
+  const seenByWatch = state.jobs.filter((job) => job.watch?.unseen);
+  if (due.length === 0 && seenByWatch.length === 0) return null;
   return (
     <div className="fa-due">
+      {seenByWatch.map((job) => (
+        <div className="fa-setup-notice fa-setup-notice-warn fa-due-item" role="alert" key={job.id}>
+          <span>
+            <strong>{job.title}:</strong> {job.watch!.found}
+          </span>
+          <Button variant="subtle" size="sm" onClick={() => void seen(job.id)}>
+            Done
+          </Button>
+        </div>
+      ))}
       {due.map((job) => (
         <div className="fa-setup-notice fa-setup-notice-warn fa-due-item" role="alert" key={job.id}>
           <span>

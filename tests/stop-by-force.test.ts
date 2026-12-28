@@ -47,3 +47,28 @@ test("stop gives an unsaved daemon longer before it uses force", { skip: process
   assert.deepEqual([result.code, result.signal, result.left], [0, "SIGKILL", false]);
   assert.ok(result.ms > 9_000, `${result.ms} ms`);
 });
+
+test("stop finds the daemon when its control file is damaged", { skip: process.platform !== "linux" }, async () => {
+  const tmp = tempDir();
+  const home = join(tmp.dir, "home");
+  mkdirSync(join(tmp.dir, "apps/daemon/src"), { recursive: true });
+  mkdirSync(home);
+  const script = join(tmp.dir, "apps/daemon/src/main.ts");
+  writeFileSync(script, `setInterval(() => {}, 1000);\nconsole.log("ready");`);
+  const daemon = spawn(process.execPath, [script], { env: { ...process.env, FARADAY_HOME: home }, stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    await new Promise((ready) => daemon.stdout!.once("data", ready));
+    writeFileSync(join(home, "control.json"), `{"pid": ${daemon.pid}, "port": 41`);
+    const ended = new Promise((done) => daemon.once("exit", done));
+    let out = "";
+    const stop = spawn(process.execPath, [launcher, "stop"], { env: { ...process.env, FARADAY_HOME: home } });
+    stop.stdout.on("data", (chunk) => (out += chunk));
+    assert.equal(await new Promise((done) => stop.once("exit", done)), 0);
+    assert.match(out, new RegExp(`Stopped Faraday 2 \\(pid ${daemon.pid}\\)`));
+    await ended;
+    assert.equal(existsSync(join(home, "control.json")), false);
+  } finally {
+    daemon.kill("SIGKILL");
+    tmp.cleanup();
+  }
+});

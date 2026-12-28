@@ -114,6 +114,32 @@ export class PlanStore {
     return next;
   }
 
+  /** Records a finished part as it finishes, so a stop or a restart does not lose it. */
+  markDone(id: string, stepId: string, output: string): void {
+    const plan = this.load(id);
+    this.write({ ...plan, done: { ...plan.done, [stepId]: output.slice(0, 8000) } });
+  }
+
+  /** A review said this part is not finished after all. */
+  unmarkDone(id: string, stepId: string): void {
+    const plan = this.load(id);
+    if (plan.done === undefined || !(stepId in plan.done)) return;
+    const done = { ...plan.done };
+    delete done[stepId];
+    this.write({ ...plan, done });
+  }
+
+  /** Plans left "running" by a daemon that stopped. Marks them failed so they can be tried again. */
+  failInterrupted(): number {
+    const rows = this.db.prepare("SELECT id FROM routing_plan WHERE state IN ('running', 'approved')").all() as Array<{ id: string }>;
+    for (const row of rows) {
+      this.setState(row.id, "failed");
+      this.db.prepare("DELETE FROM reservation WHERE run_id = ?").run(row.id);
+      this.setLastRun(row.id, { status: "stopped", reason: "Faraday stopped while this was running. Check the changed files, then try the unfinished parts again." });
+    }
+    return rows.length;
+  }
+
   /** Removes a step. Refused when another step depends on it. Proposed plans only. */
   removeStep(id: string, stepId: string): RoutedPlan {
     const plan = this.loadEditable(id);

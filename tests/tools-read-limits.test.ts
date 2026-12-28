@@ -37,9 +37,9 @@ test("fs_read refuses a 5.6 MB png without loading it as text", async (t) => {
 test("fs_read recognises known binary extensions by name", async (t) => {
   const tmp = tempDir();
   t.after(tmp.cleanup);
-  writeFileSync(join(tmp.dir, "doc.pdf"), "%PDF-1.4 plain looking text");
-  const result = await toolNamed("fs_read").run({ path: "doc.pdf" }, contextFor(tmp.dir));
-  assert.equal(result.output, BINARY_MESSAGE("PDF document", "27 bytes"));
+  writeFileSync(join(tmp.dir, "doc.stl"), "solid plain looking text...");
+  const result = await toolNamed("fs_read").run({ path: "doc.stl" }, contextFor(tmp.dir));
+  assert.equal(result.output, BINARY_MESSAGE("STL model", "27 bytes"));
 });
 
 test("fs_read refuses an unknown extension when the first 4 KB hold a NUL byte", async (t) => {

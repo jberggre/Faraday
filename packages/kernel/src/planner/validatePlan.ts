@@ -7,7 +7,7 @@ export const MAX_PLAN_STEPS = 12;
 export const MAX_TITLE_LENGTH = 120;
 
 const PLAN_KEYS = ["steps", "private"];
-const STEP_KEYS = ["id", "title", "kind", "dependsOn", "gui"];
+const STEP_KEYS = ["id", "title", "kind", "dependsOn", "gui", "private"];
 const GUI_KEYS = ["apps", "hostnames", "actions"];
 const GUI_ACTIONS: readonly string[] = ["read", "navigate", "type", "click"];
 // Exact hostname only: lowercase labels separated by dots, at least one dot. No wildcard, scheme, port or path.
@@ -55,6 +55,14 @@ function checkGui(raw: unknown, where: string): Check<GuiScope> {
 }
 
 function checkStep(raw: unknown, index: number): Check<PlanStep> {
+  const checked = checkShape(raw, index);
+  const flag = isRecord(raw) ? raw.private : undefined;
+  if (!checked.ok || flag === undefined) return checked;
+  if (typeof flag !== "boolean") return bad(`step ${index + 1} private must be true or false`);
+  return flag ? { ok: true, value: { ...checked.value, private: true } } : checked;
+}
+
+function checkShape(raw: unknown, index: number): Check<PlanStep> {
   const where = `step ${index + 1}`;
   if (!isRecord(raw)) return bad(`${where} must be an object`);
   const extra = extraKey(raw, STEP_KEYS);

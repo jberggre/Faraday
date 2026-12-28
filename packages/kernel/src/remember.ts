@@ -7,7 +7,7 @@ import { clampText, nowUnix } from "@faraday/protocol";
 import type { ToolContext, ToolDefinition } from "./tools.ts";
 
 /** Tools whose result outlives the chat. */
-export const KEEPS_AFTER_CHAT: ReadonlySet<string> = new Set(["memory_add", "remind", "schedule_task"]);
+export const KEEPS_AFTER_CHAT: ReadonlySet<string> = new Set(["memory_add", "remind", "schedule_task", "watch"]);
 
 // Characters that show nothing or move the cursor: controls, direction marks and "tag" letters, which a model can
 // still read. The two joiners stay, because some languages and emoji need them.
@@ -106,6 +106,13 @@ export function scheduleFrom(args: Record<string, unknown>, now = new Date()): J
   return { kind: "once", at: Math.floor(when / 1000) };
 }
 
+/** True when the owner's own words ask for this day again and again, so one single date would be wrong. */
+export function askedToRepeat(words: string, schedule: JobSchedule): boolean {
+  if (schedule.kind !== "once") return false;
+  const day = DAYS[new Date(schedule.at * 1000).getDay()];
+  return new RegExp(`\\b(every|each)\\s+(single\\s+)?(day|week|morning|evening|night|${day})\\b|\\b${day}s\\b`, "i").test(words);
+}
+
 /** The schedule in words, for the approval card and the model's confirmation. */
 export function describeSchedule(schedule: JobSchedule): string {
   if (schedule.kind === "once") return `once, ${new Date(schedule.at * 1000).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}`;
@@ -139,6 +146,9 @@ function scheduleTool(name: "remind" | "schedule_task", description: string): To
   const kind = name === "remind" ? "reminder" : "task";
   // The card and the job use the same time, however long the owner takes to say yes.
   const resolved = new WeakMap<object, NewSchedule>();
+  /** What each run has set up, so that the same one is not asked about and kept twice. */
+  const madeIn = new Set<string>();
+  const key = (runId: string, made: NewSchedule): string => `${runId}|${made.text.toLowerCase().replace(/[.!]+$/, "")}|${JSON.stringify(made.schedule)}`;
   const read = (args: Record<string, unknown>): NewSchedule => {
     const text = kept(args.text);
     if (!text) throw new Error('"text" is required.');
@@ -152,6 +162,8 @@ function scheduleTool(name: "remind" | "schedule_task", description: string): To
     sideEffect: "external",
     action(args, ctx) {
       const made = read(args);
+      if (askedToRepeat(ctx.callbacks.ownerWords?.() ?? "", made.schedule)) throw new Error('The owner asked for this to repeat, so one date is wrong. Send "repeat": "weekly" or "daily".');
+      if (madeIn.has(key(ctx.runId, made))) throw new Error("This one is already set up. Do not set it up again.");
       resolved.set(args, made);
       const when = describeSchedule(made.schedule);
       const runs = kind === "task" ? `\n${ctx.callbacks.describeTaskRun?.() ?? ""}` : "";
@@ -164,7 +176,9 @@ function scheduleTool(name: "remind" | "schedule_task", description: string): To
     async run(args, ctx: ToolContext) {
       const made = resolved.get(args) ?? read(args);
       if (!ctx.callbacks.addSchedule) return { ok: false, output: "Reminders cannot be set up from here." };
-      return { ok: true, output: ctx.callbacks.addSchedule(made) };
+      const output = ctx.callbacks.addSchedule(made);
+      madeIn.add(key(ctx.runId, made));
+      return { ok: true, output };
     },
   };
 }
@@ -245,11 +259,4 @@ export function fireReminder(
       // A notice that fails must not stop the reminder showing in the app.
     }
   }
-}
-
-/** Older facts that match the request, sent with the request itself. The newest ones stay at the start,
- *  which must read the same from turn to turn or a local model reads everything again. */
-export function relatedFacts(older: Fact[], prompt: string): string {
-  const found = rankFacts(older, prompt, 4, 2);
-  return found.length === 0 ? "" : `Older things the owner asked you to remember that may matter here:\n${found.map((fact) => `- ${fact.text}`).join("\n")}`;
 }

@@ -3,10 +3,11 @@
 // through service.toolCalls. Subagents and helper delegation live in subagents.ts (service.subagents).
 
 import { worthChecking } from "./checkable.ts";
+import { afterCheck, runsSomething } from "./doneNote.ts";
 import { argumentProblem } from "./argumentCheck.ts";
 import { closestTool } from "./closestTool.ts";
 import { ASK_FOR_PATH, freeName, observeMissingPath } from "./missingPath.ts";
-import type { AccessMode, Action, ApprovalDecision, Artifact, Fact, PolicyVerdict, RunMode, Workspace } from "@faraday/protocol";
+import type { JobRecord, AccessMode, Action, ApprovalDecision, Artifact, Fact, PolicyVerdict, RunMode, Workspace } from "@faraday/protocol";
 import { clampText, newId, nowUnix } from "@faraday/protocol";
 import type { FaradayService } from "./service.ts";
 import type { MemoryService } from "./memory.ts";
@@ -21,16 +22,21 @@ import type { ConfigStore } from "./config.ts";
 import { sanitizeForDisplay } from "./displayText.ts";
 import { makePictureForConfig, type PictureRecord } from "./pictureRender.ts";
 import { isLocalModel, PERSONAL_MARK } from "./reach.ts";
+import { describeWatch, watchAsAsked, type WatchInput } from "./watch.ts";
 import { KEEPS_AFTER_CHAT, kept, describeSchedule } from "./remember.ts";
 import { NO_OTHER_WAY } from "./helperAsk.ts";
+import type { MailDesk } from "./mail/account.ts";
+import { refusedAfterMail } from "./mail/tools.ts";
 import { createReachState, isPersonalChat, judgeCall, judgeSending, staysLocal } from "./reachRun.ts";
 import { holdRepeat } from "./runResume.ts";
 import type { ResumePlan } from "./runResume.ts";
+import { searchPastChats } from "./chatSearch.ts";
 
 export interface ToolCallsContext {
   readonly store: Store;
   readonly config: ConfigStore;
   readonly memory: MemoryService;
+  readonly mail: MailDesk;
   readonly tools: Map<string, ToolDefinition>;
   /** Read live from the class: the set is cleared and filled while runs stop. */
   readonly cancelledRuns: Set<string>;
@@ -41,6 +47,8 @@ export interface ToolCallsContext {
   emitEvent: FaradayService["emitEvent"];
   createDraft: FaradayService["createDraft"];
   createJob: FaradayService["scheduler"]["createJob"];
+  createWatch: FaradayService["scheduler"]["createWatch"];
+  prepareWatch: (input: WatchInput) => JobRecord;
   webSearch: FaradayService["webSearch"];
   gitInfo: FaradayService["gitInfo"];
   browserCheck: FaradayService["browserCheck"];
@@ -76,6 +84,13 @@ export function toolContext(
       personal,
     };
   };
+  // A watch asked for in this chat: its task may do no more than a task set up here.
+  const ownerWords = (): string => ctx.store.listEvents(sessionId).filter((event) => event.runId === runId && (event.type === "turn.started" || (event.type === "note" && event.data.kind === "added-read"))).map((event) => String(event.data.typed ?? event.data.prompt ?? event.data.text ?? "")).join("\n");
+  const watchHere = (input: WatchInput): WatchInput => {
+    const run = taskRun();
+    if (input.type === "page" && (privateMode || run.personal)) throw new Error("This chat stays on this computer, so it cannot set up a watch on a web page. The owner can add it on the Automate page.");
+    return { ...input, workspaceId: workspace.id, access: run.access, mode: run.mode, route: run.route, personal: run.personal };
+  };
   // What is remembered from a chat with a model on this computer stays with such models. The owner can share it later.
   const factStaysLocal = () => privateMode || isPersonalChat(ctx.store, sessionId) || isLocalModel(getAdapter());
   return {
@@ -89,6 +104,8 @@ export function toolContext(
     callbacks: {
       searchMemory: (query) => ctx.memory.searchText(query, isLocalModel(getAdapter())),
       factStaysLocal,
+      ...(allowSubagent ? { searchChats: (query: string) => searchPastChats(ctx.store, query, sessionId) } : {}),
+      ownerWords,
       addMemory: (text) => {
         const fact = ctx.memory.addFact({
           text,
@@ -103,6 +120,15 @@ export function toolContext(
         const run = taskRun();
         return `Runs alone in ${workspace.name}: ${run.mode} mode, ${run.access} access, ${run.route === "private" ? "models on this computer only" : `${run.route} route`}. It cannot approve anything.`;
       },
+      describeWatch: (input) => {
+        const run = taskRun();
+        const job = ctx.prepareWatch(watchHere(watchAsAsked(input, ownerWords())));
+        return describeWatch(job, `It runs alone in ${workspace.name}: ${run.mode} mode, ${job.access} access, ${run.route === "private" ? "models on this computer only" : `${run.route} route`}. It cannot approve anything.`);
+      },
+      addWatch: (input) => {
+        const job = ctx.createWatch(watchHere(watchAsAsked(input, ownerWords())));
+        return `Watch set up: ${job.title}. It looks every ${job.watch!.everyMinutes} minutes. The owner sees it on the Automate page.`;
+      },
       addSchedule: (made) => {
         const title = clampText(made.text.replace(/\s+/g, " "), 60);
         const when = describeSchedule(made.schedule);
@@ -115,6 +141,12 @@ export function toolContext(
         const prompt = run.personal ? markPersonal(made.text) : made.text;
         ctx.createJob({ title, prompt, workspaceId: workspace.id, schedule: made.schedule, access: run.access, mode: run.mode, route: run.route });
         return `Task set up, ${when}.`;
+      },
+      mail: {
+        desk: ctx.mail,
+        draft: (to, subject, body) => ctx.createDraft({ to, subject, body }, { fromMail: true }).id,
+        warn: (text) => void ctx.emitEvent(sessionId, runId, "note", { kind: "fence", text }),
+        filesRead: () => [...new Set(ctx.store.listEvents(sessionId).filter((event) => event.runId === runId && event.type === "tool.started" && /^(fs_read|fs_read_range|fs_outline|fs_search|git_diff)$/.test(String(event.data.name))).map((event) => String((event.data.arguments as { path?: unknown } | undefined)?.path ?? "project files")))],
       },
       draftMail: (to, subject, body) => {
         const draft = ctx.createDraft({ to, subject, body });
@@ -178,7 +210,7 @@ export async function handleToolCall(
   },
   toolCtx: ToolContext,
   allowedTools: Set<string>,
-  state: { sessionId: string; runId: string; approvalHandler?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision>; autonomous: boolean; halted: boolean; endWith?: string; guard: RunGuard; resume?: ResumePlan | null },
+  state: { sessionId: string; runId: string; approvalHandler?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision>; noGrants?: boolean; autonomous: boolean; halted: boolean; endWith?: string; guard: RunGuard; resume?: ResumePlan | null },
 ): Promise<ModelMessage> {
   const { sessionId, runId } = state;
   // A stop between two tool calls of one reply must not let the later calls run.
@@ -233,7 +265,7 @@ export async function handleToolCall(
   if (place instanceof Error) return failMessage(`TOOL ERROR (bad arguments): ${place.message}`);
   const outside = place?.verdict ?? (toolCtx.reach && isPersonalChat(ctx.store, sessionId) ? judgeSending(action) : null);
   if (outside?.verdict === "ask") {
-    action.effects = { ...action.effects, onlyOnce: true };
+    action.effects = { ...action.effects, onlyOnce: true, atComputer: true };
     if (place) action.summary = `${action.summary} (outside this project: ${place.where})`;
   }
   if (chosen) {
@@ -253,10 +285,13 @@ export async function handleToolCall(
     ctx.emitEvent(sessionId, runId, "tool.finished", { toolCallId: call.id, name: call.name, ok: false, denied: true, code: "already_done", reason: held, durationMs: 0 });
     return failMessage(held);
   }
-  const currentCtx = { ...context.policyArgs, grants: ctx.store.listGrants(), outside };
-  let verdict = evaluateAction(action, currentCtx);
+  const currentCtx = { ...context.policyArgs, grants: state.noGrants ? [] : ctx.store.listGrants(), outside };
+  const strangers = refusedAfterMail(ctx.store, sessionId, call.name);
+  let verdict: PolicyVerdict = strangers ? { verdict: "deny", code: "after_mail", reason: strangers } : evaluateAction(action, currentCtx);
   // Access settings and grants cover names the model picked. One that Faraday picked is always asked about.
   if (chosen && verdict.verdict === "allow") verdict = { verdict: "ask", code: "chosen_name", reason: "Faraday chose this file name because the model sent none." };
+  // What runs at sign-in runs outside the sandbox, so a paired phone cannot allow it, even with a home folder as the project.
+  if (verdict.code === "startup_file") action.effects = { ...action.effects, onlyOnce: true, atComputer: true };
   let allowed = verdict.verdict === "allow";
   if (verdict.verdict === "deny") {
     ctx.emitEvent(sessionId, runId, "tool.finished", {
@@ -318,9 +353,17 @@ export async function handleToolCall(
   if (result.ok && (call.name === "fs_write" || call.name === "fs_patch" || call.name === "fs_edit_lines" || call.name === "run_command")) toolCtx.searchMemo?.clear();
   // fs_edit_lines runs its own check and reports it as the third output line; a pass needs no re-check.
   const editCheckPassed = call.name === "fs_edit_lines" && result.output.split("\n")[2] === "Check passed.";
-  if (result.ok && (call.name === "fs_write" || call.name === "fs_patch" || (call.name === "fs_edit_lines" && !editCheckPassed)) && worthChecking(toolCtx.workspace.path, String(chosen ?? call.arguments.path ?? ""))) state.guard.unverifiedEdit = true;
+  const edited = result.ok && (call.name === "fs_write" || call.name === "fs_patch" || call.name === "fs_edit_lines") && worthChecking(toolCtx.workspace.path, String(chosen ?? call.arguments.path ?? ""));
+  if (edited) {
+    if (!editCheckPassed) state.guard.unverifiedEdit = true;
+    // A syntax check is not a test, so the note still counts this change as untested.
+    state.guard.changedCode = true;
+    state.guard.codeState = "untested";
+  }
   if (call.name === "run_check" || call.name === "run_command") {
-    state.guard.unverifiedEdit = false;
+    // A command that never started, or only looked around, checked nothing.
+    if (result.check && runsSomething(result.check.command)) state.guard.unverifiedEdit = false;
+    if (result.check) state.guard.codeState = afterCheck(state.guard.codeState, state.guard.changedCode === true, result.check);
     state.guard.lastCheck = result.output.slice(0, 300);
   }
   if (result.checkpoint) {

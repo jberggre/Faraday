@@ -1,3 +1,4 @@
+import type { Keyring } from "./mail/keyring.ts";
 import { readFileSync, statSync } from "node:fs";
 import type { BrowserOptions } from "./webBrowser/session.ts";
 import type { FaradayEvent, JobSchedule, RunRecord, SkillRecord } from "@faraday/protocol";
@@ -15,6 +16,8 @@ export interface ServiceOptions {
   mcpSpawn?: McpSpawn;
   /** How the browser starts. Tests use it to run headless against local test sites. */
   browser?: Partial<Omit<BrowserOptions, "dataDir" | "blockedPorts">>;
+  /** Where mail and calendar sign-ins are kept. Left out, the system keyring. */
+  keyring?: Keyring;
 }
 
 export interface Waiter {
@@ -112,25 +115,34 @@ export function scheduleNext(schedule: JobSchedule, from: number): number | unde
   return undefined;
 }
 
+/** A schedule from the page, the command line or the API. Anything that would have to be guessed at is refused. */
 export function parseSchedule(input: unknown, fallbackNow = nowUnix()): JobSchedule {
-  if (typeof input !== "object" || input === null) return { kind: "hourly" };
+  if (input === undefined || input === null) return { kind: "hourly" };
   const raw = input as Record<string, unknown>;
+  const time = (): string => {
+    const value = raw.time ?? "09:00";
+    const match = typeof value === "string" ? /^(\d{1,2}):(\d{2})$/.exec(value) : null;
+    if (!match || Number(match[1]) > 23 || Number(match[2]) > 59) throw new Error('A schedule time must be such as "09:00" or "17:30".');
+    return value as string;
+  };
   if (raw.kind === "once") {
-    const at = typeof raw.at === "number" ? raw.at : fallbackNow + 3600;
+    const at = raw.at ?? fallbackNow + 3600;
+    if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) throw new Error('A single run needs "at" as a time in seconds since 1970.');
     return { kind: "once", at };
   }
   if (raw.kind === "every") {
-    const minutes = typeof raw.minutes === "number" ? Math.max(1, Math.min(10080, raw.minutes)) : 60;
+    const minutes = raw.minutes ?? 60;
+    if (typeof minutes !== "number" || !(minutes >= 1 && minutes <= 10080)) throw new Error('"minutes" must be a number from 1 to 10080.');
     return { kind: "every", minutes };
   }
-  if (raw.kind === "daily") {
-    return { kind: "daily", time: typeof raw.time === "string" ? raw.time : "09:00" };
-  }
+  if (raw.kind === "daily") return { kind: "daily", time: time() };
   if (raw.kind === "weekly") {
-    const days = Array.isArray(raw.days) ? raw.days.filter((day): day is number => Number.isInteger(day) && day >= 0 && day <= 6) : [];
-    return { kind: "weekly", days: days.length ? days : [1], time: typeof raw.time === "string" ? raw.time : "09:00" };
+    const days = raw.days ?? [1];
+    if (!Array.isArray(days) || days.length === 0 || !days.every((day) => Number.isInteger(day) && day >= 0 && day <= 6)) throw new Error('"days" must be weekdays as numbers, 0 for Sunday to 6 for Saturday.');
+    return { kind: "weekly", days: days as number[], time: time() };
   }
-  return { kind: "hourly" };
+  if (raw.kind === "hourly") return { kind: "hourly" };
+  throw new Error("A schedule must be hourly, every, daily, weekly or once.");
 }
 
 export const BUILTIN_SKILLS: Array<{ name: string; description: string; body: string; status: SkillRecord["status"] }> = [

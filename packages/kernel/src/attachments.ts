@@ -5,11 +5,13 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import { confineWorkspace, runCommand } from "@faraday/sys";
 import type { AttachmentKind, AttachmentMeta, AttachmentRef } from "@faraday/protocol";
 import { estimateTokens } from "./context.ts";
 import { PERSONAL_MARK, hideSecrets, looksSecretName } from "./reach.ts";
 import { fromXml, unzipParts } from "./suggestions/documents.ts";
+import { pdfText, PDF_MAX_PAGES } from "./office/pdf.ts";
+import { OfficeError, readZip } from "./office/zip.ts";
+import { readXlsx } from "./office/xlsx.ts";
 
 export const ATTACHMENT_LIMITS = {
   perMessage: 6,
@@ -18,7 +20,7 @@ export const ATTACHMENT_LIMITS = {
   textBytes: 5_000_000,
   documentBytes: 20_000_000,
   imageBytes: 10_000_000,
-  pdfPages: 300,
+  pdfPages: PDF_MAX_PAGES,
   /** The most text kept from one file. Far more than a 32K model can be given at once. */
   keptChars: 1_000_000,
 };
@@ -50,34 +52,6 @@ function imageMime(data: Buffer): "image/png" | "image/jpeg" | null {
   return null;
 }
 
-// A PDF reader is a complicated program and the file may come from anyone, so it runs shut in, on a copy.
-// One at a time, in one folder. The text goes to a file, because a command's output keeps only its end.
-let pdfQueue: Promise<unknown> = Promise.resolve();
-function pdfText(dataDir: string, data: Buffer): Promise<{ text: string; pages: number; more: boolean }> {
-  const next = pdfQueue.then(async () => {
-    const workDir = join(dataDir, "attachments-work");
-    rmSync(workDir, { recursive: true, force: true });
-    mkdirSync(workDir, { recursive: true });
-    confineWorkspace(workDir);
-    try {
-      writeFileSync(join(workDir, "in.pdf"), data);
-      const result = await runCommand({ workspaceRoot: workDir, command: `${existsSync("/usr/bin/pdftotext") ? "/usr/bin/pdftotext" : "pdftotext"} -q -enc UTF-8 -l ${ATTACHMENT_LIMITS.pdfPages + 1} in.pdf out.txt`, timeoutMs: 30_000 });
-      if (result.exitCode === 127) throw new AttachmentError("Faraday needs the program pdftotext to read PDFs. On Ubuntu: sudo apt install poppler-utils");
-      if (result.timedOut) throw new AttachmentError("This PDF took too long to read.");
-      if (result.exitCode !== 0 || !existsSync(join(workDir, "out.txt"))) throw new AttachmentError("This PDF could not be read. It may be damaged or locked with a password.");
-      const all = readFileSync(join(workDir, "out.txt"), "utf8").split("\f");
-      if (all.at(-1)?.trim() === "") all.pop();
-      const pages = all.slice(0, ATTACHMENT_LIMITS.pdfPages);
-      if (!pages.some((page) => page.trim())) throw new AttachmentError("This PDF has no text in it, so it is probably a scan. Faraday can't read scans yet.");
-      return { text: pages.map((page, i) => `--- page ${i + 1} ---\n${page.trim()}`).join("\n"), pages: pages.length, more: all.length > pages.length };
-    } finally {
-      rmSync(workDir, { recursive: true, force: true });
-    }
-  });
-  pdfQueue = next.catch(() => undefined);
-  return next;
-}
-
 async function extract(dataDir: string, name: string, data: Buffer): Promise<{ kind: AttachmentKind; mime: string; text?: string; pages?: number; cut?: string }> {
   const ext = extname(name).toLowerCase();
   const tooBig = (limit: number, what: string) => {
@@ -91,8 +65,18 @@ async function extract(dataDir: string, name: string, data: Buffer): Promise<{ k
   if (/^\.(heic|heif|webp|gif|bmp|tiff?|avif|svgz)$/.test(ext)) throw new AttachmentError(`Faraday takes PNG and JPEG pictures. Save ${name} as one of those first.`, 415);
   if (data.subarray(0, 1024).includes("%PDF-")) {
     tooBig(ATTACHMENT_LIMITS.documentBytes, "a PDF");
-    const read = await pdfText(dataDir, data);
+    const read = await pdfText(dataDir, data).catch((error: unknown) => {
+      throw error instanceof OfficeError ? new AttachmentError(error.message) : error;
+    });
     return { kind: "pdf", mime: "application/pdf", text: read.text, pages: read.pages, ...(read.more ? { cut: `Only the first ${ATTACHMENT_LIMITS.pdfPages} pages were kept.` } : {}) };
+  }
+  if (ext === ".xlsx" || ext === ".xlsm") {
+    tooBig(ATTACHMENT_LIMITS.documentBytes, "a spreadsheet");
+    try {
+      return { kind: "doc", mime: "application/octet-stream", text: readXlsx(readZip(data)).join("\n") };
+    } catch (error) {
+      throw new AttachmentError(error instanceof OfficeError ? `${name}: ${error.message}` : `No text could be read from ${name}.`);
+    }
   }
   if (ext === ".docx" || ext === ".odt") {
     tooBig(ATTACHMENT_LIMITS.documentBytes, "a document");
@@ -112,7 +96,7 @@ async function extract(dataDir: string, name: string, data: Buffer): Promise<{ k
   } catch {
     text = null;
   }
-  if (text === null) throw new AttachmentError(`Faraday can read text files, PDFs, Word (.docx, .odt) and PNG or JPEG pictures. ${name} is none of those.`, 415);
+  if (text === null) throw new AttachmentError(`Faraday can read text files, PDFs, Word (.docx, .odt), Excel (.xlsx) and PNG or JPEG pictures. ${name} is none of those.`, 415);
   if (!text.trim()) throw new AttachmentError(`${name} is empty.`);
   return { kind: "text", mime: "text/plain", text };
 }

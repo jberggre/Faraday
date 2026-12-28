@@ -3,8 +3,10 @@
 
 import { defaultDataDir, defaultWorkDir, includeVendorFolder } from "@faraday/kernel";
 import { startNotices } from "./notify.ts";
+import { pushToPhones } from "./phonePush.ts";
 import { startSafetyCopies } from "./safetyCopy.ts";
 import { createFaradayServer } from "./server.ts";
+import { startUpdateChecks } from "./updateRoutes.ts";
 
 const dataDir = defaultDataDir();
 const port = Number(process.env.FARADAY_PORT ?? "3210");
@@ -13,8 +15,11 @@ const host = process.env.FARADAY_HOST ?? "127.0.0.1";
 includeVendorFolder();
 
 let running;
+// An update tries a new version on a copy of the data: it must start and answer, and do nothing by itself.
+const trial = process.env.FARADAY_TRIAL === "1";
+
 try {
-  running = await createFaradayServer({ dataDir, port, host, workDir: defaultWorkDir() });
+  running = await createFaradayServer({ dataDir, port, host, workDir: defaultWorkDir(), startScheduler: !trial, quiet: trial });
 } catch (error) {
   const code = (error as NodeJS.ErrnoException)?.code;
   if (code === "EADDRINUSE") {
@@ -32,12 +37,14 @@ console.log("Press Ctrl+C to stop.");
 console.log("To let a new browser in: faraday open");
 
 // Only the real program does these, so a test that starts the server shows no notices and makes no copies.
-const notices = startNotices(running.service);
-const copies = startSafetyCopies(running.service);
+const notices = trial ? null : startNotices(running.service, { wake: () => void pushToPhones(running.service).catch(() => {}) });
+const copies = trial ? null : startSafetyCopies(running.service);
+const updates = trial ? null : startUpdateChecks(running.service);
 
 const shutdown = async (): Promise<void> => {
-  notices.stop();
-  copies.stop();
+  notices?.stop();
+  copies?.stop();
+  updates?.stop();
   await running.close();
   process.exit(0);
 };

@@ -29,7 +29,7 @@ test("a search that skipped a big file or a PDF says so, with or without matches
   });
   const none = await tool("fs_search", { query: "END-MARK" });
   assert.match(none, /too big to search \(over 200 KB\): big\.log/);
-  assert.match(none, /1 file that is not plain text/);
+  assert.match(none, /1 PDF, Word or Excel file not opened: scan\.pdf/);
   assert.match(none, /No matches/);
   const some = await tool("fs_search", { query: "small note" });
   assert.match(some, /big\.log/);

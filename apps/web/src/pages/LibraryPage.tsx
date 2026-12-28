@@ -71,6 +71,7 @@ export function LibraryPage({
   };
 
   const deleteFact = async (id: string) => {
+    if (!window.confirm("Delete this fact? Faraday will forget it.")) return;
     try {
       await apiDelete(`/facts/${id}`);
       await refresh();
@@ -251,7 +252,7 @@ export function LibraryPage({
               </div>
             )}
           </Card>
-          <Card title="Add a document" subtitle="Plain text. It stays in the local database.">
+          <Card title="Add a document" subtitle="Plain text, saved on this computer. When one matches a message, it goes to the model with it: online models too, unless the privacy checks hold it back. Chats that stay on this computer never send it online.">
             <label className="fa-field">
               <span>Title</span>
               <input value={docTitle} onChange={(e) => setDocTitle(e.target.value)} placeholder="Release checklist" />

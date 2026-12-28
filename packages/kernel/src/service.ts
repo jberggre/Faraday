@@ -1,7 +1,7 @@
 // FaradayService: the kernel that owns state, policy, runs, memory, jobs and
 // approvals. Every client talks to this one object through the daemon.
 
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AccessMode, AuditEntry, AutonomyState, BootstrapState, Fact, FaradayEvent, HandoffRecord, HarnessSettings, HelperInfo, KnowledgeDoc, OutboxDraft, RouteName, RunMode, UserPreferences, Workspace } from "@faraday/protocol";
@@ -14,10 +14,11 @@ import {
   nowUnix,
   resolveRunDefaults,
 } from "@faraday/protocol";
-import { probeSandbox, runCommand, spawnCommand, protectDataDir } from "@faraday/sys"; import { commandReach, runReach } from "./reachRun.ts";
+import { probeSandbox, runCommand, spawnCommand, protectDataDir, loopbackPorts } from "@faraday/sys"; import { commandReach, runReach } from "./reachRun.ts";
 import { ConfigStore, routesList } from "./config.ts";
 import { INTERRUPTED_RUN_MESSAGE, Store } from "./store.ts";
 import { MemoryService } from "./memory.ts";
+import { MailDesk } from "./mail/account.ts";
 import { classifyForLeaving } from "./fence.ts";
 import { DEFAULT_SESSION_TITLE, deriveSessionTitle } from "./sessionTitle.ts";
 import { readGit } from "./gitRead.ts"; import { createTools } from "./tools.ts"; import { BrowserControl } from "./webBrowser/control.ts";
@@ -31,7 +32,7 @@ import { RunnerManager } from "./runners.ts";
 import { SetupController } from "./setup/controller.ts";
 import { LaneManager } from "./lanes.ts";
 import { WrappedAppManager } from "./wrappedApps.ts";
-import { isDir, plainTextFromHtml } from "./serviceTypes.ts"; import { prepareWorkFolder } from "./firstDay.ts";
+import { isDir, plainTextFromHtml } from "./serviceTypes.ts"; import { prepareWorkFolder } from "./firstDay.ts"; import { ownerOnly } from "./ownerOnly.ts";
 import type { BackgroundProcess, EventListener, QuestionWaiter, ServiceOptions, TurnHandle, TurnResult, Waiter } from "./serviceTypes.ts";
 export { parseSchedule } from "./serviceTypes.ts";
 export type { ServiceOptions, TurnHandle, TurnResult } from "./serviceTypes.ts";
@@ -42,9 +43,8 @@ import type { WrappedGlueContext } from "./wrappedGlue.ts";
 import { createRegistryApi } from "./registry.ts";
 import type { RegistryContext } from "./registry.ts";
 import { BLOCK_CODES, emptyJson, emptyPage, searchBlocked } from "./searchAnswer.ts";
-import { createSchedulerApi } from "./scheduler.ts";
-import type { ReminderListener } from "./remember.ts";
-import type { SchedulerContext } from "./scheduler.ts";
+import { createSchedulerApi } from "./scheduler.ts"; import { prepareWatch } from "./watch.ts";
+import type { ReminderListener } from "./remember.ts"; import type { SchedulerContext } from "./scheduler.ts";
 import { createSessionsApi } from "./sessions.ts";
 import type { SessionsContext } from "./sessions.ts";
 import { createOpsApi } from "./ops.ts";
@@ -62,12 +62,16 @@ import type { RunControlContext } from "./runControl.ts";
 import { createRunLoopApi } from "./runLoop.ts";
 import type { RunLoopApi, RunLoopContext } from "./runLoop.ts";
 
+const FARADAY_VERSION: string = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")).version;
+
 export class FaradayService {
   readonly dataDir: string;
   readonly store: Store;
   readonly config: ConfigStore;
   readonly passports: PassportStore;
   readonly memory: MemoryService;
+  /** The connected mail account and calendar, if any. */
+  readonly mail: MailDesk;
   readonly tools: Map<string, ToolDefinition>;
   readonly mcp: ReturnType<typeof createServiceMcp>;
   readonly gateway: ModelGateway;
@@ -116,12 +120,11 @@ export class FaradayService {
   constructor(options: ServiceOptions) {
     this.dataDir = resolve(options.dataDir);
     mkdirSync(this.dataDir, { recursive: true });
-    // The database, settings and backups inside are written with the usual permissions, so the folder is what keeps
-    // other accounts on this computer out.
-    chmodSync(this.dataDir, 0o700);
+    ownerOnly(this.dataDir, 0o700);
     mkdirSync(join(this.dataDir, "artifacts"), { recursive: true });
     mkdirSync(join(this.dataDir, "backups"), { recursive: true });
     this.store = new Store(join(this.dataDir, "faraday.db"));
+    ownerOnly(join(this.dataDir, "faraday.db"), 0o600);
     this.config = new ConfigStore(this.dataDir);
     this.store.ruledPrivate = (name, path) => {
       const { damaged, checks, privateProjects } = this.config.config.privacy;
@@ -130,6 +133,7 @@ export class FaradayService {
     for (const kept of this.config.keptAside) this.store.appendAudit("config.damaged", `A damaged settings file was kept as ${kept}`, {});
     this.passports = new PassportStore(this.store);
     this.memory = new MemoryService(this.store, this.config);
+    this.mail = new MailDesk(this.dataDir, options.keyring);
     this.tools = new Map(createTools().map((tool) => [tool.name, tool])); this.browser = new BrowserControl(this, this.tools, options.browser);
     this.mcp = createServiceMcp({ dataDir: this.dataDir, tools: this.tools, passEnv: process.env as Record<string, string>, spawn: options.mcpSpawn });
     protectDataDir(this.dataDir);
@@ -183,6 +187,7 @@ export class FaradayService {
       },
       autonomyState: (...a) => this.autonomyState(...a),
       createJob: (...a) => this.scheduler.createJob(...a),
+      createWatch: (...a) => this.scheduler.createWatch(...a), prepareWatch: (input) => prepareWatch(this.ctx, input),
       updateJob: (...a) => this.scheduler.updateJob(...a),
       emitEvent: (...a) => this.emitEvent(...a),
       get sessions() {
@@ -240,6 +245,7 @@ export class FaradayService {
       startTurn: (...a) => this.runControl.startTurn(...a),
       waitForRun: (...a) => this.runControl.waitForRun(...a),
       memory: this.memory,
+      mail: this.mail,
       tools: this.tools,
       mcp: this.mcp,
       get cancelledRuns() {
@@ -414,7 +420,7 @@ export class FaradayService {
     const id = newId("proc");
     const handle = await spawnCommand({
       workspaceRoot: workspace.path,
-      command,
+      command, keepPorts: loopbackPorts(this.config.config),
       reach: commandReach(runReach(this, workspace, false), "project"),
       network: network && !privateMode,
     });
@@ -573,7 +579,10 @@ export class FaradayService {
     if (patch.access === "full" && confirmFull !== FULL_ACCESS_PHRASE) {
       throw new Error(`Type exactly "${FULL_ACCESS_PHRASE}" to turn on Full access.`);
     }
-    const prefs = this.config.updatePreferences(patch);
+    // Full belongs to the tab that typed the phrase, so it is never saved for the others.
+    const { access, ...kept } = patch;
+    const saved = this.config.updatePreferences(access === "full" ? kept : patch);
+    const prefs: UserPreferences = access === "full" ? { ...saved, access } : saved;
     this.audit("preferences.update", `Preferences updated (depth=${prefs.depth}, access=${prefs.access}, route=${prefs.route})`, {});
     return prefs;
   }
@@ -641,7 +650,7 @@ export class FaradayService {
   // -------------------------------------------------------------------------
   // Outbox
 
-  createDraft(input: { to: string; subject: string; body: string }): OutboxDraft {
+  createDraft(input: { to: string; subject: string; body: string }, options: { fromMail?: boolean } = {}): OutboxDraft {
     const to = input.to.trim();
     const subject = input.subject.trim();
     const body = input.body.trim();
@@ -655,7 +664,8 @@ export class FaradayService {
       createdAt: nowUnix(),
     };
     this.store.createDraft(draft);
-    this.audit("outbox.draft", `Created mail draft "${subject}" to ${to}`, { data: { draftId: draft.id } });
+    // A reply written from mail keeps the sender and subject out of the record, which outlives a disconnect.
+    this.audit("outbox.draft", options.fromMail ? "Created a reply draft from mail" : `Created mail draft "${subject}" to ${to}`, { data: { draftId: draft.id } });
     return draft;
   }
 
@@ -694,7 +704,7 @@ export class FaradayService {
     const helpers = this.connections.listHelpers();
     const prefs = this.config.config.preferences;
     return {
-      version: "2.0.0-beta.1",
+      version: FARADAY_VERSION,
       protocolVersion: 1,
       config: this.config.config,
       preferences: prefs,

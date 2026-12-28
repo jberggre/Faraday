@@ -26,7 +26,7 @@ export interface ToolRun {
 
 const CHECKS = new Set(["run_check", "run_command"]);
 /** Tools that change nothing. */
-const LOOKS_ONLY = /^(fs_list|fs_read|fs_read_range|fs_outline|fs_search|memory_search|update_plan|web_|git_)/;
+const LOOKS_ONLY = /^(fs_list|fs_read|fs_read_range|fs_outline|fs_search|memory_search|chat_search|update_plan|web_|git_)/;
 
 /**
  * The answer after a nudge. `asked` says which nudge: "step" for a promise with no tool call, "check" for changes no

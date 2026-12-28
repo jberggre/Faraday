@@ -13,6 +13,16 @@ export function Locked({ browser, onIn }: { browser: Browser; onIn: () => void }
       setProblem("Faraday did not answer. Check that it is running.");
     }
   };
+  if (browser.location.hostname.endsWith(".ts.net")) {
+    return (
+      <div className="fa-boot">
+        <div className="fa-boot-inner">
+          <h1>This phone isn&apos;t paired</h1>
+          <p>On your computer, open Faraday, go to Connect, then Your phone, and choose <strong>Pair a phone</strong>. Scan the code with this phone&apos;s camera.</p>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="fa-boot">
       <div className="fa-boot-inner">

@@ -42,3 +42,14 @@ tests/web-fetch.test.ts:lan-ip
 tests/network-shut.test.ts:lan-ip
 tests/pictures.test.ts:lan-ip
 tests/helpers/testSites.ts:lan-ip
+tests/mail-chat.test.ts:email
+tests/mail-parse.test.ts:email
+tests/phone.test.ts:email
+tests/phone.test.ts:lan-ip
+tests/watch.test.ts:lan-ip
+README.md:private-term
+tests/update.test.ts:private-term
+scripts/update/update.mjs:private-term
+scripts/update/folder.mjs:private-term
+package-lock.json:private-term
+packages/kernel/src/mail/ics.ts:private-term

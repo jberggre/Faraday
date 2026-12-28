@@ -40,7 +40,7 @@ export function readReport(reply: string): StepReport | null {
 }
 
 /** The report as the owner sees it. Without one from the model, the steps on record are listed instead. */
-export function unfinishedReport(limit: number, report: StepReport | null, steps: EarlierStep[], unchecked: boolean, early?: string): string {
+export function unfinishedReport(limit: number, report: StepReport | null, steps: EarlierStep[], unchecked: boolean, early?: string, note?: string): string {
   const list = (title: string, outcome: EarlierStep["outcome"]): string[] => {
     const found = steps.filter((step) => step.outcome === outcome).slice(-15);
     return found.length > 0 ? [title, ...found.map((step) => `- ${step.name}: ${step.label}`)] : [];
@@ -49,7 +49,7 @@ export function unfinishedReport(limit: number, report: StepReport | null, steps
   return [
     early ? `Not finished: ${early}` : `Not finished: this run used all of its ${limit} step${limit === 1 ? "" : "s"}.`,
     ...(report ? [report.text] : ["The model gave no report, so this is the record of what it changed or ran.", ...(facts.length > 0 ? facts : ["It only looked at things and changed nothing."])]),
-    ...(unchecked ? ["The last change to a file was not checked by a test or a command."] : []),
+    ...(note ? [note] : unchecked ? ["The last change to a file was not checked by a test or a command."] : []),
     "Send the same request again, or say continue, to go on from here.",
   ].join("\n\n").replace(/\n\n- /g, "\n- ");
 }

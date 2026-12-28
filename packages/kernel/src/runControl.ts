@@ -2,9 +2,10 @@
 // Reached through service.runControl. The shared waiter Maps stay on the
 // class and are read through the context at the moment of use.
 
+import { keepBytes, keptBytes } from "./office/index.ts";
 import { attachmentsFor, bindAttachments } from "./attachments.ts";
 import { isPersonalChat } from "./reachRun.ts";
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, readFileSync } from "node:fs";
 import type { Action, Approval, ApprovalDecision, OwnerQuestion, PolicyVerdict, RunRecord, RunRequest } from "@faraday/protocol";
 import { FULL_ACCESS_PHRASE, SHELL_TOOLS, newId, nowUnix, resolveRunDefaults } from "@faraday/protocol";
 import type { ConfigStore } from "./config.ts";
@@ -13,7 +14,12 @@ import { DEFAULT_SESSION_TITLE, deriveSessionTitle } from "./sessionTitle.ts";
 import { checkpointPath } from "./tools.ts";
 import { refuseNonUtf8 } from "./utf8File.ts";
 import type { Store } from "./store.ts";
-import { BENCH_BUSY_MESSAGE } from "./setup/controller.ts";
+import { BENCH_BUSY_MESSAGE, RequestError } from "./setup/controller.ts";
+import { queueAdded } from "./midRun.ts";
+import { writeWholeSync } from "./writeWhole.ts";
+import { noteRestored } from "./watch.ts";
+import { expandCommand } from "./slashCommands.ts";
+import { join } from "node:path";
 import type { SetupController } from "./setup/controller.ts";
 import { bindCtx, readMaybe } from "./serviceTypes.ts";
 import type { QuestionWaiter, TurnHandle, TurnResult, Waiter } from "./serviceTypes.ts";
@@ -167,16 +173,22 @@ export function revokeGrant(ctx: RunControlContext, id: string): void {
   ctx.audit("grant.revoke", `Revoked grant ${id}`, {});
 }
 
-export function startTurn(ctx: RunControlContext, sessionId: string, input: RunRequest, options: { autonomous?: boolean; model?: string; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision> } = {}): TurnHandle {
+export function startTurn(ctx: RunControlContext, sessionId: string, input: RunRequest, options: { autonomous?: boolean; model?: string; noGrants?: boolean; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision> } = {}): TurnHandle {
   // A model benchmark owns the local model. Its throwaway service has its own idle SetupController, so it is not blocked.
   if (ctx.setup.benchRunning()) throw new Error(BENCH_BUSY_MESSAGE);
   const session = ctx.store.getSession(sessionId);
   if (!session) throw new Error("Session not found.");
   const workspace = ctx.store.getWorkspace(session.workspaceId);
   if (!workspace) throw new Error("Workspace not found.");
-  const text = (input.text ?? "").trim();
-  if (!text) throw new Error("Type a request first.");
-  const { mode, access, route } = resolveRunDefaults(ctx.config.config.harness, input);
+  const typed = (input.text ?? "").trim();
+  if (!typed) throw new Error("Type a request first.");
+  const asked = input.commands ? expandCommand(workspace.path, join(ctx.config.dataDir, "project-rules.json"), typed) : { prompt: typed };
+  const text = asked.prompt;
+  // Two runs in one chat would read each other's steps. One that was just stopped no longer counts.
+  if (ctx.store.listRuns(200).some((other) => other.sessionId === sessionId && !["done", "failed", "cancelled"].includes(other.status) && !ctx.cancelledRuns.has(other.id))) {
+    throw new RequestError(409, "This chat is already working on a request. Wait for it, or press Stop first.");
+  }
+  const { mode, access, route } = resolveRunDefaults(ctx.config.config.harness, asked.mode ? { ...input, mode: asked.mode } : input);
   if (access === "full" && input.confirmFull !== FULL_ACCESS_PHRASE) {
     throw new Error(`Type exactly "${FULL_ACCESS_PHRASE}" to use Full access.`);
   }
@@ -196,12 +208,12 @@ export function startTurn(ctx: RunControlContext, sessionId: string, input: RunR
   const attached = input.attachments?.length ? attachmentsFor(ctx.config.dataDir, input.attachments, sessionId) : [];
   ctx.store.createRun(run);
   if (session.title === DEFAULT_SESSION_TITLE && session.lastMessage === undefined) {
-    const title = deriveSessionTitle(text);
+    const title = deriveSessionTitle(asked.typed ?? text);
     ctx.store.updateSession(sessionId, { title });
     ctx.emitEvent(sessionId, run.id, "session.titled", { title, source: "auto" });
   }
   const refs = bindAttachments(ctx.config.dataDir, attached, sessionId);
-  ctx.emitEvent(sessionId, run.id, "turn.started", { prompt: text, mode, access, route, ...(refs.length ? { attachments: refs } : {}) });
+  ctx.emitEvent(sessionId, run.id, "turn.started", { prompt: text, ...(asked.typed ? { typed: asked.typed } : {}), mode, access, route, ...(refs.length ? { attachments: refs } : {}) });
   // The same rule as for files Faraday reads itself: from here on this chat stays with the models on this computer.
   if (refs.length && !isPersonalChat(ctx.store, sessionId)) ctx.emitEvent(sessionId, run.id, "note", { kind: "personal", text: "You attached a file. From here on this chat stays with the models on your computer." });
   ctx.audit("turn.started", `Started a ${mode} turn in ${workspace.name}`, { sessionId, runId: run.id, data: { access, route } });
@@ -210,6 +222,18 @@ export function startTurn(ctx: RunControlContext, sessionId: string, input: RunR
     finishRunWithError(ctx, run.id, sessionId, error instanceof Error ? error.message : String(error));
   });
   return { runId: run.id, sessionId };
+}
+
+/** Adds a message to a run that is still working. The run reads it before it next asks the model. */
+export function addToRun(ctx: RunControlContext, runId: string, text: string): { id: string } {
+  const run = ctx.store.getRun(runId);
+  if (!run || ["done", "failed", "cancelled"].includes(run.status) || ctx.cancelledRuns.has(runId)) {
+    throw new RequestError(409, "That job has already finished. Send this as a new message.");
+  }
+  const added = queueAdded(ctx.store, runId, text);
+  ctx.emitEvent(run.sessionId, runId, "note", { kind: "added", id: added.id, text: added.text });
+  ctx.audit("turn.added", "Added a message to a running job", { sessionId: run.sessionId, runId });
+  return { id: added.id };
 }
 
 export function cancelRun(ctx: RunControlContext, runId: string): void {
@@ -347,7 +371,7 @@ export function revertRun(ctx: RunControlContext, runId: string, options: { forc
     if (seen.has(checkpoint.path)) return false;
     seen.add(checkpoint.path);
     const full = checkpointPath(workspace.path, checkpoint.path);
-    const current = readMaybe(full);
+    const current = keptBytes(checkpoint.path, checkpoint.after) ? (existsSync(full) ? keepBytes(readFileSync(full)) : null) : readMaybe(full);
     if (current === null) return checkpoint.existed;
     return checkpoint.existed ? current !== checkpoint.after : current !== checkpoint.after;
   });
@@ -361,9 +385,14 @@ export function revertRun(ctx: RunControlContext, runId: string, options: { forc
   for (const checkpoint of checkpoints) {
     const full = checkpointPath(workspace.path, checkpoint.path);
     try {
-      refuseNonUtf8(full, checkpoint.path);
-      if (checkpoint.existed && checkpoint.before !== null) {
-        writeFileSync(full, checkpoint.before, "utf8");
+      // A Word or Excel file is put back byte for byte.
+      const bytes = keptBytes(checkpoint.path, checkpoint.before);
+      if (!keptBytes(checkpoint.path, checkpoint.after)) refuseNonUtf8(full, checkpoint.path);
+      if (checkpoint.existed && bytes) {
+        writeWholeSync(full, bytes);
+        restored++;
+      } else if (checkpoint.existed && checkpoint.before !== null) {
+        writeWholeSync(full, checkpoint.before);
         restored++;
       } else {
         if (existsSync(full)) rmSync(full, { force: true });
@@ -376,6 +405,7 @@ export function revertRun(ctx: RunControlContext, runId: string, options: { forc
   }
   ctx.emitEvent(run.sessionId, runId, "note", { kind: "revert", text: `Reverted ${restored} file change(s) from this run.`, skipped });
   ctx.audit("run.reverted", `Reverted ${restored} file change(s) from run`, { sessionId: run.sessionId, runId, data: { restored, skipped } });
+  noteRestored(ctx.store, workspace, checkpoints.map((checkpoint) => checkpoint.path));
   return { runId, restored, skipped };
 }
 
@@ -388,6 +418,7 @@ export function createRunControlApi(ctx: RunControlContext) {
     revokeGrant: bindCtx(ctx, revokeGrant),
     startTurn: bindCtx(ctx, startTurn),
     cancelRun: bindCtx(ctx, cancelRun),
+    addToRun: bindCtx(ctx, addToRun),
     denyRunOwnerRequests: bindCtx(ctx, denyRunOwnerRequests),
     runCancellation: bindCtx(ctx, runCancellation),
     waitForRun: bindCtx(ctx, waitForRun),

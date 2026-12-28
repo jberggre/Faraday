@@ -81,7 +81,7 @@ function listSubRoutes(subSource: string, authRequired: boolean): Route[] {
 /** Every route the daemon answers, in source order, with its token requirement. */
 export function listRoutes(source: string, serverDir: string = dirname(SERVER)): Route[] {
   const lines = source.split("\n");
-  const authIndex = lines.findIndex((line) => line.includes("supplied !== token"));
+  const authIndex = lines.findIndex((line) => line.includes("!isOwner && !paired"));
   if (authIndex < 0) throw new Error("Token comparison not found in the daemon source.");
   const routes = new Map<string, Route>();
   const add = (method: string, path: string, index: number): void => {
@@ -135,9 +135,11 @@ test("every /api route sits behind the token check, and the static UI does not",
   const OAUTH_CALLBACK = "/api/providers/openrouter/oauth/callback";
   // The other one hands a new browser the key, for a one-time code only the key holder can ask for (let-in.test.ts).
   const ENTER = "/api/enter";
-  assert.ok(api.filter((route) => route.path !== OAUTH_CALLBACK && route.path !== ENTER).every((route) => route.authRequired), "an /api route is answered before the token check");
+  // And the one that gives a phone its own key, for a pairing code shown on this computer (phone.test.ts).
+  const PAIR = "/api/phone/pair";
+  assert.ok(api.filter((route) => route.path !== OAUTH_CALLBACK && route.path !== ENTER && route.path !== PAIR).every((route) => route.authRequired), "an /api route is answered before the token check");
   assert.deepEqual(
     routes.filter((route) => !route.authRequired),
-    [{ method: "GET", path: "/*", authRequired: false }, { method: "GET", path: OAUTH_CALLBACK, authRequired: false }, { method: "POST", path: ENTER, authRequired: false }],
+    [{ method: "GET", path: "/*", authRequired: false }, { method: "GET", path: OAUTH_CALLBACK, authRequired: false }, { method: "POST", path: ENTER, authRequired: false }, { method: "POST", path: PAIR, authRequired: false }],
   );
 });

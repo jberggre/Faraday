@@ -7,6 +7,13 @@ steps in one request), run through Faraday's own run loop. Each job has an autom
     npm run model-check -- --model gemma4:12b          # 24 jobs, three times each
     npm run model-check -- --model NAME --reps 1
     npm run model-check -- selftest                    # no model: proves the jobs and checks
+    npm run model-check -- --model NAME --set hard     # the harder set, 14 jobs
+
+The harder set has scripts with exact output rules, network jobs, jobs over several files and jobs with
+a rule that is easy to miss. Its results go to `NAME-hard/`, so the scores of the first 24 stay comparable.
+Add `-- selftest --set hard` to prove its checks.
+
+`--set office` has 9 jobs on made-up PDF, Word and Excel files (`office-jobs.mjs`): find, total, make and change.
 
 It needs Ollama and the safe sandbox. `--swap-model NAME` uses the faster llama-swap engine.
 Results are in `~/.cache/faraday-model-check/NAME/`: `summary.txt`, one line per run in `runs.jsonl`,
@@ -18,9 +25,13 @@ used. Helpers, sign-in files and anything outside the job's folder are refused.
 
 ## Keeping it honest
 
-Never train a model on these jobs, on the subjects in `HELD_OUT`, or on the job shapes marked "only
-here" in `scripts/model-check/jobs.mjs`. When you add a job, run the self test: every check must fail
+Never train a model on these jobs, on the subjects in `HELD_OUT` or `HARD_SUBJECTS`, or on the job shapes marked "only
+here" in `scripts/model-check/jobs.mjs` and `hard-jobs.mjs`. When you add a job, run the self test: every check must fail
 before the work is done and pass after it.
 
 Compare two models only on scores from the same Faraday version on the same computer. 72 runs can't
 tell apart models that are a few jobs apart.
+
+## Speed switches
+
+`node scripts/model-check/speed.mjs --model NAME --switch SWITCH` runs the standard and hard jobs with one switch off and on. The switches are `tools-once`, `library-last`, `trim-less`, `helper-model`, `helper-settings` and `subagent-trim`. All are off unless a model's settings name them (`models.profiles.NAME.speed`).

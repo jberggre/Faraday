@@ -10,9 +10,14 @@ test("every model check job and its check behaves", async (t) => {
   if (!(await probeSandbox()).proven) return t.skip("no working sandbox here");
   const tmp = tempDir("faraday-model-check-");
   const script = fileURLToPath(new URL("../scripts/model-check/run.mjs", import.meta.url));
-  const out = await new Promise<string>((done, fail) =>
-    execFile(process.execPath, [script, "selftest", "--work", tmp.dir], { timeout: 180_000 }, (error, stdout) => (error ? fail(new Error(stdout || error.message)) : done(stdout))),
+  const selftest = (args: string[]) => new Promise<string>((done, fail) =>
+    execFile(process.execPath, [script, "selftest", "--work", tmp.dir, ...args], { timeout: 180_000 }, (error, stdout) => (error ? fail(new Error(stdout || error.message)) : done(stdout))),
   );
+  const out = await selftest([]);
+  const hard = await selftest(["--set", "hard"]);
+  const office = await selftest(["--set", "office"]);
   tmp.cleanup();
   assert.match(out, /every job and check behaves/);
+  assert.match(office, /selftest \(office set\)[\s\S]*every job and check behaves/);
+  assert.match(hard, /selftest \(hard set\)[\s\S]*every job and check behaves/);
 });

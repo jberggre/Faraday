@@ -19,6 +19,8 @@ export interface BrowserOptions extends ProxyOptions {
   /** Tests that run as root turn Chromium's own sandbox off. */
   sandbox?: boolean;
   settleMs?: number;
+  /** Extra browser switches. Tests use this to keep their windows off the screen. */
+  extraArgs?: string[];
 }
 
 export const BROWSER_MARK = "x-faraday-browser";
@@ -43,6 +45,17 @@ interface Snapshot extends Collected {
   url: string;
   title: string;
 }
+
+const SIGN_IN_HELP = `<!doctype html><meta charset="utf-8"><title>Sign in for Faraday</title>
+<body style="font: 18px/1.6 sans-serif; max-width: 34em; margin: 3em auto; padding: 0 1em">
+<h1>This is Faraday's own browser</h1>
+<p>It is separate from your Chrome, so you are not signed in anywhere yet. Nothing is wrong.</p>
+<ol>
+<li>Type the address of the site in the address bar at the top, then press Enter.</li>
+<li>Sign in yourself.</li>
+<li>Close this window when you are done. Faraday keeps the sign-in.</li>
+</ol>
+<p>If there is no site you want to sign in to, just close this window.</p>`;
 
 type Mode = "look" | "send" | "owner";
 
@@ -138,7 +151,8 @@ export class WebBrowser {
           "--disable-blink-features=SharedWorker",
           "--disable-shared-workers",
           // WebRTC would otherwise send packets past the proxy, to this computer and the local network too.
-          "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic", "--disable-extensions", "--disable-sync", "--password-store=basic", "--no-first-run", "--disable-dev-shm-usage"],
+          "--webrtc-ip-handling-policy=disable_non_proxied_udp", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--disable-quic", "--disable-extensions", "--disable-sync", "--password-store=basic", "--no-first-run", "--disable-dev-shm-usage",
+          ...(this.options.extraArgs ?? [])],
       });
       await this.guard(this.context);
       await this.context.route("**/*", (route) => this.route(route));
@@ -485,6 +499,8 @@ export class WebBrowser {
       this.proxy?.previews.clear();
       // A blank page only: whatever a chat left open must not get the owner's freedom to send.
       const page = await this.freshPage();
+      // Without this the window is plain white and looks broken. The address stays about:blank.
+      await page.setContent(SIGN_IN_HELP);
       this.mode = "owner";
       await page.bringToFront();
     });

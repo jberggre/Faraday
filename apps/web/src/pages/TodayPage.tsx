@@ -4,7 +4,6 @@ import type { NotifyFn, Page } from "../types.ts";
 import { ApprovalCard } from "../ApprovalCard.tsx";
 import { Badge, Button, Card, EmptyState, Icon, SectionHeader, fmtDateTime, timeAgo } from "../ui.tsx";
 import { apiPost, apiPut } from "../api.ts";
-import { NebulaMark } from "../NebulaMark.tsx";
 import { hasResults, useSetup } from "../setup/useSetup.ts";
 import { isConnectedHelper } from "../connections.ts";
 import { SuggestionsCard } from "../SuggestionsCard.tsx";
@@ -15,7 +14,6 @@ export function TodayPage({
   notify,
   openSession,
   navigate,
-  openLive,
   openWizard,
 }: {
   state: BootstrapState;
@@ -23,7 +21,6 @@ export function TodayPage({
   notify: NotifyFn;
   openSession: (id: string) => void;
   navigate: (page: Page) => void;
-  openLive: () => void;
   openWizard?: () => void;
 }) {
   const pending = state.approvals.filter((a) => a.status === "pending");
@@ -240,28 +237,6 @@ export function TodayPage({
               </div>
             </div>
             <p className="fa-small-note">{state.server.sandbox.detail}</p>
-          </Card>
-
-          <Card title="Presence" subtitle="Nebula follows real run events.">
-            <div className="fa-presence-promo">
-              <NebulaMark
-                width={56}
-                height={19}
-                fontPx={5.5}
-                mood={state.live.status}
-                persona={state.preferences.companion}
-                reducedMotion={state.preferences.reducedMotion}
-                label={`Presence: ${state.live.status}`}
-                className="fa-presence-nebula"
-              />
-              <div>
-                <strong>{state.preferences.companion === "sparky" ? "Sparky" : state.preferences.companion === "vesper" ? "Vesper" : "Nebula"} is {state.live.status}</strong>
-                <p className="fa-muted">{state.live.activeRuns} active run(s). Voice add-ons are not installed; captions are ready.</p>
-              </div>
-            </div>
-            <Button variant="subtle" size="sm" onClick={openLive}>
-              <Icon name="live" size={15} /> Open Live view
-            </Button>
           </Card>
         </div>
       </div>

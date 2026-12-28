@@ -4,9 +4,16 @@ import { RUN_MODES } from "@faraday/protocol";
 import { apiDelete, apiGet, apiPatch, apiPost } from "../api.ts";
 import type { NotifyFn } from "../types.ts";
 import { Badge, Button, Card, EmptyState, Icon, SectionHeader, Toggle, fmtDateTime, fmtSchedule, statusLabel, timeAgo } from "../ui.tsx";
+import { Watches } from "./Watches.tsx";
 import { RunnersPanel } from "../HarnessPanels.tsx";
 
 type ScheduleKind = "every" | "hourly" | "daily";
+
+/** Only for a plain address, so that nothing can be slipped into the link. */
+function mailtoLink(draft: { to: string; subject: string; body: string }): string | null {
+  if (!/^[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+$/.test(draft.to)) return null;
+  return `mailto:${encodeURIComponent(draft.to).replace("%40", "@")}?subject=${encodeURIComponent(draft.subject)}&body=${encodeURIComponent(draft.body.replace(/\r?\n/g, "\r\n"))}`;
+}
 
 export function AutomatePage({
   state,
@@ -19,6 +26,7 @@ export function AutomatePage({
   notify: NotifyFn;
   openSession: (id: string) => void;
 }) {
+  const jobs = state.jobs.filter((job) => job.kind !== "watch");
   const [goals, setGoals] = useState<{ path: string; exists: boolean; text: string } | null>(null);
   const [showJobForm, setShowJobForm] = useState(false);
   const [jobTitle, setJobTitle] = useState("");
@@ -81,6 +89,7 @@ export function AutomatePage({
         openSession(handle.sessionId);
         await refresh();
       } else {
+        if (!window.confirm("Delete this job? Its chats stay.")) return;
         await apiDelete(`/jobs/${id}`);
         await refresh();
         notify("Job deleted.", "ok");
@@ -159,7 +168,7 @@ export function AutomatePage({
           <Icon name="mail" size={16} />
           <div>
             <strong>Outbox</strong>
-            <span>{state.outbox.filter((d) => d.status === "draft").length} draft(s) waiting. Sending is not available yet: email sending is not set up.</span>
+            <span>{state.outbox.filter((d) => d.status === "draft").length} draft(s) waiting. Faraday never sends them: open one in your mail program or copy it.</span>
           </div>
         </div>
       </div>
@@ -234,7 +243,7 @@ export function AutomatePage({
       )}
 
       <Card title="Jobs" subtitle="Enable, run now, or delete. Each run leaves a session and a record of what it did.">
-        {state.jobs.length === 0 ? (
+        {jobs.length === 0 ? (
           <EmptyState
             icon="automate"
             title="No jobs yet"
@@ -243,7 +252,7 @@ export function AutomatePage({
           />
         ) : (
           <div className="fa-stack-sm">
-            {state.jobs.map((job) => {
+            {jobs.map((job) => {
               const workspace = state.workspaces.find((w) => w.id === job.workspaceId);
               const isRunning = runningJob === job.id;
               return (
@@ -292,6 +301,8 @@ export function AutomatePage({
         )}
       </Card>
 
+      <Watches state={state} refresh={refresh} notify={notify} openSession={openSession} />
+
       <div className="fa-two-col">
         <Card
           title="Goals"
@@ -320,7 +331,7 @@ export function AutomatePage({
 
         <Card
           title="Outbox"
-          subtitle="Mail drafts written by Faraday and kept on this computer. Sending email is not available yet in this version."
+          subtitle="Mail drafts written by Faraday and kept on this computer. Faraday never sends them."
           actions={
             <Button variant="subtle" size="sm" onClick={() => setShowDraftForm((s) => !s)}>
               <Icon name="plus" size={14} /> New draft
@@ -360,8 +371,19 @@ export function AutomatePage({
                     <span className="fa-muted fa-small">{fmtDateTime(draft.createdAt)}{draft.sentAt ? ` · sent ${fmtDateTime(draft.sentAt)}` : ""}</span>
                     {draft.status === "draft" ? (
                       <>
-                        <Button variant="subtle" size="sm" disabled title="Sending email is not available: email sending is not set up yet.">
-                          Sending unavailable — email not set up
+                        {/* Faraday never sends. The owner's own mail program opens with the draft filled in. */}
+                        {mailtoLink(draft) && <a className="fa-button fa-button-subtle fa-button-sm" href={mailtoLink(draft) ?? undefined}>Open in your mail program</a>}
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() =>
+                            void navigator.clipboard.writeText(draft.body).then(
+                              () => notify("Copied the message.", "ok"),
+                              () => notify("Could not copy. Select the text instead.", "error"),
+                            )
+                          }
+                        >
+                          Copy text
                         </Button>
                         <Button
                           variant="ghost"

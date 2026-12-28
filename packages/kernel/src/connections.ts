@@ -198,13 +198,15 @@ export async function setLocalModel(ctx: ConnectionsContext, patch: {
   fastEngine?: Partial<FarConfig["models"]["fastEngine"]>;
   localContextWindow?: number;
   localTimeoutMs?: number;
+  /** Settings per model; see modelProfile.ts. */
+  profiles?: unknown;
 }): Promise<FarConfig["models"]> {
   const fast = mergeFastEngine(ctx.config.config.models.fastEngine, patch.fastEngine);
   if (patch.fastEngine && fast.enabled) {
     if (!fast.model || !fast.replaces) throw new RequestError(400, "Choose the model's name in llama-swap and the Ollama model it stands in for.");
     if (!isLocalModel({ kind: "local", model: fast.model, baseUrl: fast.url })) throw new RequestError(400, "The faster engine must run on this computer, such as http://127.0.0.1:8080/v1.");
   }
-  const next = ctx.config.updateModels({ ...patch, fastEngine: fast });
+  const next = ctx.config.updateModels({ ...patch, fastEngine: fast } as Partial<FarConfig["models"]>);
   ctx.gateway.invalidateLocalProbe();
   await refreshPassports(ctx);
   ctx.audit(

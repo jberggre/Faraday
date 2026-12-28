@@ -10,6 +10,8 @@ import { confineWorkspace } from "@faraday/sys";
 import { makeDesignPack } from "./designPack.ts";
 import { PERSONAL_MARK } from "../reach.ts";
 import { isFileKey } from "./documents.ts";
+import { writeMessage } from "./message.ts";
+import { dayText } from "./dates.ts";
 import type { Chat, ChatMessage, Suggestion } from "./types.ts";
 
 const run = promisify(execFile);
@@ -209,6 +211,28 @@ Reply in exactly this form and nothing else:
   return files.some((f) => riskyCommands(f.body)) ? `${count} It has commands that can delete, install, publish or change the system. Check with someone you trust before you run them.` : count;
 }
 
+/** A message from the one file the idea rests on. It is written only when it passes the check in message.ts. */
+async function makeMessage(deps: DraftDeps, s: Suggestion, dir: string, change: string, answer: string): Promise<string> {
+  const key = s.factKeys.find(isFileKey);
+  const path = key?.slice("file:".length) ?? "";
+  const text = path && deps.readFile ? (await deps.readFile(path)).slice(0, 8000) : "";
+  if (!text) throw new Error('The file is gone or may no longer be read. Check that "Your files" is on.');
+  const last = join(dir, "message.txt");
+  const before = change && existsSync(last) ? readFileSync(last, "utf8") : "";
+  // What the owner said to answer is kept with the draft, so a later change still knows it.
+  const said = join(dir, "answer.txt");
+  const reply = s.topic.startsWith("message:reply:");
+  if (reply && answer) writeFileSync(said, answer, "utf8");
+  const wanted = reply && existsSync(said) ? readFileSync(said, "utf8") : "";
+  if (reply && !wanted) throw new Error("Say in a few words what you want to answer, then press Write it.");
+  // Only the local model sees this: the mark stops any other from being sent it.
+  const chat: Chat = (messages) => deps.chat(messages.map((m, i) => (i === 1 ? { ...m, content: `${PERSONAL_MARK}\n${m.content}` } : m)));
+  const message = await writeMessage(chat, { task: s.why, name: basename(path), text, today: dayText(new Date()), change, before, answer: wanted });
+  writeFileSync(last, message, "utf8");
+  writeFileSync(join(dir, "README.md"), `# A message to send\n\nIt is in message.txt. Every number, date and name in it was found in ${basename(path)}. Whether it says the right thing is for you to judge. Nothing has been sent.\n`, "utf8");
+  return "Checked against your file. Read it before you send it.";
+}
+
 /** Copies a project's files without its git folder. Links that lead out of the source are left behind. */
 function copyWork(from: string, to: string): void {
   const root = realpathSync(from);
@@ -277,11 +301,12 @@ async function makeCode(deps: DraftDeps, s: Suggestion, dir: string, change: str
 }
 
 /** Makes or remakes the draft. `change` is what the owner asked to be different, or "" for a first draft. */
-export async function makeDraft(deps: DraftDeps, s: Suggestion, profile: string[], change = ""): Promise<DraftResult> {
+export async function makeDraft(deps: DraftDeps, s: Suggestion, profile: string[], change = "", answer = ""): Promise<DraftResult> {
   const again = isDraftDir(deps.dataDir, s.draftDir);
   const dir = again ? (s.draftDir as string) : join(draftsRoot(deps.dataDir), `${slug(s.title)}-${s.id.slice(0, 8)}`);
   mkdirSync(dir, { recursive: true });
   try {
+    if (s.maker === "message") return { dir, sessionId: null, note: await makeMessage(deps, s, dir, change, answer) };
     if (s.maker === "code") return { dir, ...(await makeCode(deps, s, dir, change)) };
     if (s.maker === "design") {
       const fresh = `${dir}.new`;
@@ -323,7 +348,7 @@ export function showDraft(dir: string): DraftFile[] {
       const path = join(at, name);
       const info = lstatSync(path);
       const rel = relative(dir, path);
-      if (out.length >= 60 || info.isSymbolicLink() || rel === "result") continue;
+      if (out.length >= 60 || info.isSymbolicLink() || rel === "result" || rel === "plan.json" || rel === "reminder.json" || rel === "answer.txt") continue;
       if (info.isDirectory()) {
         walk(path);
         continue;
@@ -338,7 +363,7 @@ export function showDraft(dir: string): DraftFile[] {
     }
   };
   walk(dir);
-  const first = (f: DraftFile) => (["README.md", "SUMMARY.md"].includes(f.name) ? 0 : f.kind === "image" ? 1 : 2);
+  const first = (f: DraftFile) => (f.name === "message.txt" ? -1 : ["README.md", "SUMMARY.md"].includes(f.name) ? 0 : f.kind === "image" ? 1 : 2);
   return out.sort((a, b) => first(a) - first(b));
 }
 

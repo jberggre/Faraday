@@ -114,6 +114,7 @@ export function RunnersPanel({
   };
 
   const action = async (runner: RunnerRecord, verb: "start" | "pause" | "resume" | "stop" | "delete" | "steer") => {
+    if (verb === "delete" && !window.confirm("Delete this runner? It cannot be brought back.")) return;
     setBusy(`${runner.id}:${verb}`);
     try {
       if (verb === "delete") await apiDelete(`/runners/${runner.id}`);

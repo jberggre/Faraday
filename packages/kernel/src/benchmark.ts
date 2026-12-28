@@ -319,8 +319,9 @@ export async function runBenchmarkSuite(host: FaradayService, options: Benchmark
           currentStats = { model: "claude (mock)", toolCalls: 1, toolPassRate: parsed.proofOk ? 1 : 0 };
           return {
             passed,
-            detail: `proof=${parsed.proofOk === true} output=${clampText(parsed.result ?? parsed.proofMessage ?? child.stderr, 160)}`,
-            error: child.code === 0 ? undefined : `helper mock process exited ${child.code}: ${clampText(child.stderr, 160)}`,
+            detail: `proof=${parsed.proofOk === true} output=${clampText(parsed.result ?? parsed.proofMessage ?? /^\s*(?:\w*Error): (.*)$/m.exec(child.stderr)?.[1] ?? child.stderr, 160)}`,
+            // The reason only: a failed child also prints its source line and stack.
+            error: child.code === 0 ? undefined : `helper mock process exited ${child.code}: ${clampText(/^\s*(?:\w*Error): (.*)$/m.exec(child.stderr)?.[1] ?? child.stderr, 160)}`,
           };
         },
       },

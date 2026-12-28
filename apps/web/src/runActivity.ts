@@ -25,3 +25,9 @@ export function activityText(events: readonly FaradayEvent[], runId: string, now
   }
   return `Faraday is working · ${seconds} s`;
 }
+
+/** The badge of a tool step that has not finished. */
+export function openStepLabel(stopped: boolean, waiting: boolean): string {
+  if (stopped) return "not running";
+  return waiting ? "waiting for you" : "running";
+}

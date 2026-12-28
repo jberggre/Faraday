@@ -1,8 +1,6 @@
 // Interactive Faraday console. Raw terminal, alternate screen, SSE-backed
 // state, and the old conversation-first layout.
 
-import { FACES, loadFace, parseFace, saveFace } from "./emblem.ts";
-import type { FaceName } from "./emblem.ts";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,13 +18,13 @@ import type {
   SessionRecord,
 } from "@faraday/protocol";
 import type { NebulaMood } from "@faraday/nebula";
-import { parseKeys } from "./input.ts";
+import { createKeyReader } from "./input.ts";
 import type { Key } from "./input.ts";
-import { renderConsole } from "./render.ts";
+import { maxScroll, renderConsole } from "./render.ts";
 import type { ConsoleRenderState, OverlayItem, OverlayState, TranscriptItem } from "./render.ts";
 import { detectColorDepth } from "./theme.ts";
 import type { ColorDepth } from "./theme.ts";
-import { createBackend } from "./client.ts";
+import { createBackend, folderPath } from "./client.ts";
 import type { ConsoleBackend, SessionDetail } from "./client.ts";
 
 export interface ConsoleFlags {
@@ -38,7 +36,6 @@ export interface ConsoleFlags {
   noTui?: boolean;
 }
 
-const MOOD_CYCLE: NebulaMood[] = ["idle", "listening", "thinking", "coding", "speaking", "verifying", "sleeping", "alert"];
 
 const PALETTE_COMMANDS: OverlayItem[] = [
   { label: "/help", hint: "keys and commands" },
@@ -56,7 +53,6 @@ const PALETTE_COMMANDS: OverlayItem[] = [
   { label: "/new", hint: "new session" },
   { label: "/sessions", hint: "session history" },
   { label: "/clear", hint: "clear the view" },
-  { label: "/face", hint: "eye, sparky or vesper" },
   { label: "/stop", hint: "toggle the STOP switch" },
   { label: "/quit", hint: "leave the console" },
 ];
@@ -79,13 +75,16 @@ export class Console {
   private busy = false;
   private activeRunId: string | undefined;
   private composer = "";
+  private cursor = 0;
+  private scroll = 0;
+  private overlayShownAt = 0;
+  private lost = false;
   private overlay: OverlayState | null = null;
   private planGoal = "";
   private planSteps: Array<{ title: string; status: string }> = [];
   private message = "";
   private mood: NebulaMood = "idle";
   private time = 0;
-  private face: FaceName = loadFace();
   private detail: SessionDetail | null = null;
   private pendingApproval: Approval | null = null;
   private pendingQuestion: OwnerQuestion | null = null;
@@ -104,10 +103,12 @@ export class Console {
   private suspended = false;
   private quitting = false;
   private resolveDone!: () => void;
+  private readonly readKeys = createKeyReader();
   private readonly onData = (chunk: string): void => {
-    for (const key of parseKeys(chunk)) this.handleKey(key);
+    for (const key of this.readKeys(chunk)) this.handleKey(key);
   };
   private readonly onResize = (): void => {
+    process.stdout.write("\x1b[2J");
     this.dirty = true;
     this.render();
   };
@@ -131,11 +132,11 @@ export class Console {
     let workspace = this.boot.workspaces[0];
     if (this.flags.workspace) {
       const wanted = this.flags.workspace;
-      const found = this.boot.workspaces.find((w) => w.path === wanted || w.name === wanted || w.id === wanted);
+      const found = this.boot.workspaces.find((w) => w.path === folderPath(wanted) || w.name === wanted || w.id === wanted);
       if (found) workspace = found;
       else {
         try {
-          const added = await this.backend.addWorkspace(wanted);
+          const added = await this.backend.addWorkspace(folderPath(wanted));
           this.boot = await this.backend.bootstrap();
           workspace = this.boot.workspaces.find((w) => w.id === added.id) ?? workspace;
         } catch (error) {
@@ -163,7 +164,10 @@ export class Console {
       const session = await this.backend.createSession(this.workspaceId);
       await this.loadSession(session.id);
     }
-    this.unsubscribe = this.backend.subscribe((event) => this.onEvent(event));
+    this.unsubscribe = this.backend.subscribe(
+      (event) => this.onEvent(event),
+      (connected) => this.onLink(connected),
+    );
     this.enterTerminal();
     this.renderTimer = setInterval(() => {
       if (this.suspended || this.quitting) return;
@@ -177,7 +181,7 @@ export class Console {
   }
 
   private enterTerminal(): void {
-    process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+    process.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H");
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
       process.stdin.resume();
@@ -198,7 +202,7 @@ export class Console {
       }
       process.stdin.pause();
     }
-    process.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l");
+    process.stdout.write("\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
   }
 
   private suspend(): void {
@@ -214,13 +218,13 @@ export class Console {
       }
       process.stdin.pause();
     }
-    process.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l");
+    process.stdout.write("\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
   }
 
   private resume(): void {
     if (!this.suspended) return;
     this.suspended = false;
-    process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+    process.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H");
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(true);
       process.stdin.resume();
@@ -262,13 +266,22 @@ export class Console {
     if (this.suspended || this.quitting) return;
     const width = process.stdout.columns || 80;
     const height = process.stdout.rows || 24;
-    const state: ConsoleRenderState = {
+    const state = this.renderState(width, height);
+    const lines = renderConsole(state);
+    // Each line is cleared before it is written, so nothing from the last frame stays behind a shorter one.
+    process.stdout.write(`\x1b[?2026h\x1b[H${lines.map((line) => `\x1b[2K${line}`).join("\r\n")}\x1b[0m\x1b[?2026l`);
+    this.dirty = false;
+  }
+
+  private renderState(width: number, height: number): ConsoleRenderState {
+    return {
+      cursor: this.cursor,
+      scroll: this.scroll,
       width,
       height,
       depth: this.depth,
       reducedMotion: this.boot.preferences.reducedMotion,
       time: this.time,
-      face: this.face,
       mood: this.mood,
       sessionId: this.sessionId,
       sessionTitle: this.sessionTitle,
@@ -288,9 +301,36 @@ export class Console {
       stopped: this.boot.autonomy.stopped,
       viewLabel: this.overlay?.kind === "view" ? this.overlay.title.toUpperCase() : "CHAT",
     };
-    const lines = renderConsole(state);
-    process.stdout.write(`\x1b[H${lines.join("\r\n")}\x1b[0m\x1b[J`);
-    this.dirty = false;
+  }
+
+  private scrollBy(lines: number): void {
+    const limit = maxScroll(this.renderState(process.stdout.columns || 80, process.stdout.rows || 24));
+    this.scroll = Math.max(0, Math.min(limit, this.scroll + lines));
+  }
+
+  private setComposer(text: string, cursor = [...text].length): void {
+    this.composer = text;
+    this.cursor = cursor;
+  }
+
+  private insert(text: string): void {
+    const chars = [...this.composer];
+    const added = [...text];
+    chars.splice(this.cursor, 0, ...added);
+    this.setComposer(chars.join(""), this.cursor + added.length);
+  }
+
+  private onLink(connected: boolean): void {
+    if (this.quitting || connected === !this.lost) return;
+    this.lost = !connected;
+    this.message = connected ? "Connected to Faraday again." : "Lost the connection to Faraday. If it was stopped, press Ctrl+Q and run faraday again.";
+    if (!connected) {
+      this.busy = false;
+      this.activeRunId = undefined;
+      this.liveText = "";
+      this.mood = "alert";
+    }
+    this.dirty = true;
   }
 
   private scheduleRefresh(): void {
@@ -329,6 +369,7 @@ export class Console {
     this.pendingQuestion = questions[0] ?? null;
     if (this.overlay) return;
     if (this.pendingApproval && this.pendingApproval.id !== this.dismissedApprovalId) {
+      this.overlayShownAt = Date.now();
       this.overlay = {
         kind: "approval",
         title: "Approval needed",
@@ -415,6 +456,8 @@ export class Console {
         this.addItem({ role: "system", text: `[check] ${String(event.data.name ?? "check")}: ${event.data.passed ? "passed" : "failed"}` });
       } else if (event.type === "turn.failed") {
         this.addItem({ role: "system", text: `Run failed: ${String(event.data.error ?? "unknown error")}` });
+      } else if (event.type === "note" && event.data.kind === "added") {
+        this.addItem({ role: "you", text: String(event.data.text ?? "") });
       } else if (event.type === "note" && event.data.kind === "revert") {
         this.addItem({ role: "system", text: String(event.data.text ?? "Reverted changes.") });
       }
@@ -490,8 +533,9 @@ export class Console {
       this.busy = false;
       this.activeRunId = undefined;
       this.liveText = "";
-      this.addItem({ role: "system", text: `Run failed: ${String(event.data.error ?? "unknown error")}` });
-      this.mood = "alert";
+      const cancelled = Boolean(event.data.cancelled);
+      this.addItem({ role: "system", text: cancelled ? "Run cancelled." : `Run failed: ${String(event.data.error ?? "unknown error")}` });
+      this.mood = cancelled ? "idle" : "alert";
       this.scheduleRefresh();
     } else if (event.type === "turn.cancelled") {
       this.busy = false;
@@ -500,6 +544,12 @@ export class Console {
       this.addItem({ role: "system", text: "Run cancelled." });
       this.mood = "idle";
       this.scheduleRefresh();
+    } else if (event.type === "note" && event.data.kind === "added") {
+      // From this console or the page: shown at once, then marked when the model has it.
+      this.addItem({ role: "you", text: String(event.data.text ?? "") });
+      this.message = "Added. Faraday reads it before its next step.";
+    } else if (event.type === "note" && event.data.kind === "added-read") {
+      this.message = "Faraday has read what you added.";
     } else if (event.type === "note" && (event.data.kind === "revert" || event.data.kind === "fence")) {
       this.addItem({ role: "system", text: String(event.data.text ?? "") });
     }
@@ -513,9 +563,10 @@ export class Console {
       this.dirty = true;
       return;
     }
-    if (key.name === "text" && key.text) {
-      this.composer += key.text;
+    if ((key.name === "text" || key.name === "paste") && key.text) {
+      this.insert(key.name === "paste" ? key.text.replace(/\n+$/, "") : key.text);
       this.message = "";
+      this.scroll = 0;
       this.dirty = true;
       return;
     }
@@ -525,15 +576,42 @@ export class Console {
         void this.submitComposer();
         break;
       case "backspace":
-        this.composer = [...this.composer].slice(0, -1).join("");
+      case "delete": {
+        const chars = [...this.composer];
+        const at = key.name === "backspace" ? this.cursor - 1 : this.cursor;
+        if (at >= 0 && at < chars.length) {
+          chars.splice(at, 1);
+          this.setComposer(chars.join(""), at);
+        }
+        break;
+      }
+      case "left":
+        this.cursor = Math.max(0, this.cursor - 1);
+        break;
+      case "right":
+        this.cursor = Math.min([...this.composer].length, this.cursor + 1);
+        break;
+      case "home":
+      case "ctrl+a":
+        this.cursor = 0;
+        break;
+      case "end":
+        this.cursor = [...this.composer].length;
+        break;
+      case "pageup":
+        this.scrollBy(Math.max(1, (process.stdout.rows || 24) - 12));
+        break;
+      case "pagedown":
+        this.scrollBy(-Math.max(1, (process.stdout.rows || 24) - 12));
         break;
       case "ctrl+u":
-        this.composer = "";
+        this.setComposer("");
         break;
       case "ctrl+w": {
-        const trimmed = this.composer.replace(/\s+$/, "");
-        const cut = trimmed.lastIndexOf(" ");
-        this.composer = cut >= 0 ? trimmed.slice(0, cut + 1) : "";
+        const chars = [...this.composer];
+        const before = chars.slice(0, this.cursor).join("").replace(/\s+$/, "");
+        const kept = before.slice(0, Math.max(before.lastIndexOf(" "), before.lastIndexOf("\n")) + 1);
+        this.setComposer(kept + chars.slice(this.cursor).join(""), [...kept].length);
         break;
       }
       case "tab":
@@ -549,13 +627,13 @@ export class Console {
       case "up":
         if (this.history.length > 0) {
           this.historyIndex = this.historyIndex < 0 ? this.history.length - 1 : Math.max(0, this.historyIndex - 1);
-          this.composer = this.history[this.historyIndex] ?? "";
+          this.setComposer(this.history[this.historyIndex] ?? "");
         }
         break;
       case "down":
         if (this.history.length > 0 && this.historyIndex >= 0) {
           this.historyIndex = Math.min(this.history.length - 1, this.historyIndex + 1);
-          this.composer = this.history[this.historyIndex] ?? "";
+          this.setComposer(this.history[this.historyIndex] ?? "");
         }
         break;
       case "ctrl+b":
@@ -581,13 +659,9 @@ export class Console {
         this.items = [];
         this.message = "View cleared.";
         break;
-      case "ctrl+n":
-        this.mood = MOOD_CYCLE[(MOOD_CYCLE.indexOf(this.mood) + 1) % MOOD_CYCLE.length];
-        this.message = `Nebula mood: ${this.mood}`;
-        break;
       case "ctrl+c":
         if (this.busy && this.activeRunId) void this.cancelActive();
-        else if (this.composer) this.composer = "";
+        else if (this.composer) this.setComposer("");
         else this.message = "Ctrl+Q quits.";
         break;
       case "ctrl+q":
@@ -595,6 +669,7 @@ export class Console {
         break;
       case "escape":
         this.message = "";
+        this.scroll = 0;
         break;
       default:
         break;
@@ -605,8 +680,15 @@ export class Console {
   private handleOverlayKey(key: Key): void {
     const overlay = this.overlay;
     if (!overlay) return;
+    if (key.name === "pageup" || key.name === "pagedown" || ((key.name === "up" || key.name === "down") && !overlay.items?.length)) {
+      const step = key.name === "up" || key.name === "down" ? 1 : Math.max(1, (process.stdout.rows || 24) - 14);
+      const back = key.name === "up" || key.name === "pageup";
+      overlay.scroll = Math.max(0, Math.min(500, (overlay.scroll ?? 0) + (back ? -step : step)));
+      return;
+    }
     if (overlay.kind === "approval" && overlay.approval) {
-      if (key.name === "text" && key.text) {
+      // Keys already on their way when the card appeared were meant for the input line, not for this.
+      if (key.name === "text" && key.text && Date.now() - this.overlayShownAt > 600) {
         const ch = key.text.toLowerCase();
         if (ch === "y") void this.decideApproval("once");
         else if (ch === "s") void this.decideApproval("session");
@@ -619,7 +701,7 @@ export class Console {
       return;
     }
     if (overlay.kind === "question" && overlay.question) {
-      if (key.name === "text" && key.text) overlay.input = `${overlay.input ?? ""}${key.text}`;
+      if ((key.name === "text" || key.name === "paste") && key.text) overlay.input = `${overlay.input ?? ""}${key.text}`;
       else if (key.name === "backspace") overlay.input = [...(overlay.input ?? "")].slice(0, -1).join("");
       else if (key.name === "enter" || key.name === "ctrl+j") void this.submitQuestion();
       else if (key.name === "escape") {
@@ -670,16 +752,36 @@ export class Console {
     const text = this.composer.trim();
     if (!text) return;
     if (text.startsWith("/")) {
-      this.composer = "";
+      this.setComposer("");
       await this.handleSlash(text);
+      return;
+    }
+    if (this.busy && this.activeRunId) {
+      await this.addWhileWorking(this.activeRunId, text);
       return;
     }
     if (this.busy) {
       this.message = "A run is active. Wait for it or press Ctrl+X to cancel.";
       return;
     }
-    this.composer = "";
+    this.setComposer("");
+    this.scroll = 0;
     await this.sendText(text);
+  }
+
+  /** Enter during a job adds to it. What could not be added stays in the box. */
+  private async addWhileWorking(runId: string, text: string): Promise<void> {
+    this.setComposer("");
+    this.scroll = 0;
+    try {
+      await this.backend.addToRun(runId, text);
+      this.history.push(text);
+      this.historyIndex = -1;
+    } catch (error) {
+      this.setComposer(text);
+      this.message = error instanceof Error ? error.message : String(error);
+    }
+    this.dirty = true;
   }
 
   private async sendText(text: string): Promise<void> {
@@ -707,7 +809,8 @@ export class Console {
     } catch (error) {
       this.busy = false;
       this.mood = "alert";
-      this.addItem({ role: "system", text: `Error: ${error instanceof Error ? error.message : String(error)}` });
+      const why = error instanceof Error ? error.message : String(error);
+      this.addItem({ role: "system", text: why === "fetch failed" ? "Faraday did not answer. If it was stopped, press Ctrl+Q and run faraday again." : `Error: ${why}` });
     }
     this.dirty = true;
   }
@@ -799,7 +902,7 @@ export class Console {
           break;
         }
         try {
-          const added = await this.backend.addWorkspace(arg);
+          const added = await this.backend.addWorkspace(folderPath(arg));
           this.boot = await this.backend.bootstrap();
           this.workspaceId = added.id;
           this.workspaceName = added.name;
@@ -824,16 +927,6 @@ export class Console {
       case "/sessions":
         this.openHistory();
         break;
-      case "/face": {
-        const next = arg ? parseFace(arg) : FACES[(FACES.indexOf(this.face) + 1) % FACES.length];
-        if (!next) {
-          this.message = "Face must be one of: eye, sparky, vesper.";
-          break;
-        }
-        this.face = next;
-        this.message = saveFace(next) ? `Face: ${next}` : `Face: ${next} (could not be saved for next time)`;
-        break;
-      }
       case "/clear":
         this.items = [];
         this.message = "View cleared.";
@@ -1018,7 +1111,7 @@ export class Console {
     this.overlay = null;
     const command = label.split(" ")[0];
     if (["/mode", "/route", "/access"].includes(command)) {
-      this.composer = `${command} `;
+      this.setComposer(`${command} `);
       this.message = `Type the value after ${command} and press Enter.`;
       return;
     }
@@ -1064,9 +1157,10 @@ export class Console {
       "  Ctrl+B  navigate views          Ctrl+R  inspector",
       "  Ctrl+K  command palette         Ctrl+O  session history",
       "  Ctrl+E  external editor         Ctrl+X  cancel active run",
-      "  Ctrl+L  clear view              Ctrl+N  cycle nebula mood",
+      "  Ctrl+L  clear view",
       "  Ctrl+Q  quit                    Tab     cycle mode",
       "  Shift+Tab cycle access          Enter   send",
+      "  PgUp/PgDn scroll                Left/Right/Home/End move",
       "",
       "Commands:",
       "  /mode build|plan|review|ask|research",
@@ -1075,7 +1169,6 @@ export class Console {
       "  /workspace <path>   /new   /sessions   /clear",
       "  /plan   /build   /skills   /missions   /loops",
       "  /fleet  /apps   /settings   /stop   /app   /quit",
-      "  /face eye|sparky|vesper",
       "",
       "Plan and Review are read-only. Owner acts always need you.",
     ];
@@ -1109,7 +1202,7 @@ export class Console {
       if (result.error) {
         this.message = `Editor failed: ${result.error.message}`;
       } else {
-        this.composer = readFileSync(file, "utf8").replace(/\r\n/g, "\n").trim();
+        this.setComposer(readFileSync(file, "utf8").replace(/\r\n/g, "\n").trim());
         this.message = "Editor closed. Press Enter to send.";
       }
     } finally {

@@ -45,7 +45,9 @@ test("no spelling of an owner-only address works without this computer's own key
   const { port, service } = server;
   const device = service.registry.createPairing("phone").token;
   const victim = service.registry.createPairing("tablet").device.id;
-  const state = () => JSON.stringify([service.store.getMeta("devices"), service.browser.status(), service.connections.linker.status("claude")]);
+  // When a paired phone was last seen changes with every request it makes, refused or not.
+  const paired = () => JSON.parse(service.store.getMeta("devices") ?? "[]", (key, value) => (key === "lastSeenAt" ? undefined : value)) as unknown;
+  const state = () => JSON.stringify([paired(), service.browser.status(), service.connections.linker.status("claude")]);
   const before = state();
 
   const ownerOnly: Array<[string, string]> = [

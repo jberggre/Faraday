@@ -8,14 +8,14 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentRole } from "@faraday/protocol";
 
-export const CURRENT_DEFAULTS_VERSION = 2;
+export const CURRENT_DEFAULTS_VERSION = 3;
 
 export const AGENTS_FILE = "agents.json";
 export const DEFAULTS_VERSION_FILE = "defaults-version.json";
 export const MIGRATION_NOTES_FILE = "migration-notes.json";
 
 // Only these tools may ever be added by the migration. No tool that writes without asking is listed here:
-// memory_add, remind and schedule_task are asked about every time, whatever the access setting.
+// memory_add, remind, schedule_task and watch are asked about every time, whatever the access setting.
 export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "fs_list",
   "fs_read",
@@ -29,6 +29,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "memory_add",
   "remind",
   "schedule_task",
+  "watch",
 ]);
 
 // Tools added per defaults version. Each one is applied only to built-in roles whose
@@ -36,6 +37,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 export const DEFAULTS_MIGRATION_TOOLS: Readonly<Record<number, readonly string[]>> = {
   1: ["fs_outline", "fs_read_range"],
   2: ["memory_search", "memory_add", "remind", "schedule_task"],
+  3: ["watch"],
 };
 
 export interface AddedTools {

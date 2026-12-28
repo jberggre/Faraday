@@ -22,13 +22,15 @@ const COST_RANK: Record<PoolKind, number> = { free: 0, subscription: 1, metered:
 
 /**
  * One window can take this step. Headroom is what is left after the owner reserve.
- * Window units are not carried on WindowState yet, so the estimate is compared as requests.
+ * The step's estimate is compared in the window's own unit.
  * A window that resets before the step's estimated duration ends gives no usable headroom.
  */
 function windowTakes(w: WindowState, step: RouteStep, now: string): boolean {
   const avail = w.limit * (1 - w.ownerReserve) - w.used;
   if (!(avail > 0)) return false;
-  if (step.estUnits.requests > avail) return false;
+  const { requests, tokensIn, tokensOut, usd } = step.estUnits;
+  const need = w.unit === "tokens_in" ? tokensIn : w.unit === "tokens_out" ? tokensOut : w.unit === "usd" ? usd : requests;
+  if (need > avail) return false;
   const reset = nextReset(w.anchor, now);
   if (reset !== null && Date.parse(reset) <= Date.parse(now) + step.estDurationMs) return false;
   return true;

@@ -64,6 +64,10 @@ export interface ActionEffects {
   moneyUsd?: number;
   /** A yes covers this one time. No session or project permission is saved, and Full access does not skip the question. */
   onlyOnce?: boolean;
+  /** A question about sending typed text out: the answers are "Send it" and "Keep it here". */
+  sendOrKeep?: boolean;
+  /** A paired phone may deny this but not allow it. */
+  atComputer?: boolean;
 }
 
 export type RiskLevel = "low" | "medium" | "high" | "owner_act";
@@ -510,6 +514,7 @@ export interface HarnessSettings {
   skillAutoLoad: boolean;
   notifications: boolean;
   safetyCopy: boolean;
+  updateCheck: boolean;
 }
 
 export type JobSchedule =
@@ -520,10 +525,36 @@ export type JobSchedule =
   /** days: 0 is Sunday. */
   | { kind: "weekly"; days: number[]; time: string };
 
+export type WatchType = "folder" | "page" | "program" | "job";
+
+export interface WatchSpec {
+  type: WatchType;
+  /** A folder in the project, a page address, a program's name or a job's id. */
+  target: string;
+  /** Only files with this in their name, or new page lines that mention it. */
+  contains?: string;
+  when?: "finishes" | "fails";
+  action: "notify" | "task";
+  everyMinutes: number;
+  nextCheckAt: number;
+  /** What it saw when it last fired, and whether the owner has seen that. */
+  found?: string;
+  foundAt?: number;
+  unseen?: boolean;
+  /** Failed checks in a row. */
+  fails: number;
+  /** When it started tasks in the last hour, and the run it started last, until that is settled. */
+  fired: number[];
+  runId?: string;
+  /** What was there at the last look. */
+  state?: unknown;
+}
+
 export interface JobRecord {
   id: string;
-  /** A reminder only tells the owner. It starts no run. */
-  kind?: "reminder";
+  /** A reminder only tells the owner. It starts no run. A watch looks for something and then tells or starts a task. */
+  kind?: "reminder" | "watch";
+  watch?: WatchSpec;
   title: string;
   prompt: string;
   workspaceId?: string;
@@ -674,6 +705,8 @@ export interface DeviceRecord {
   lastSeenAt?: number;
   revoked: boolean;
   tokenPreview: string;
+  /** The Tailscale account the device was paired from. Its key is refused from any other. */
+  login?: string;
 }
 
 export interface ConnectorRecord {
@@ -732,6 +765,8 @@ export interface FarConfig {
       needsMib: number;
     };
     localContextWindow: number;
+    /** What is set per local model, by name. See modelProfile.ts. */
+    profiles?: Record<string, ModelProfile>;
     localTimeoutMs: number;
     hostedTimeoutMs: number;
     providers: Array<{
@@ -896,6 +931,8 @@ export interface RunRequest {
   allowDemo?: boolean;
   /** Ids of files uploaded with POST /api/attachments that go with this message. */
   attachments?: string[];
+  /** The owner typed this text, so a leading /command in it is carried out. Never set for text from anywhere else. */
+  commands?: boolean;
 }
 
 export type AttachmentKind = "text" | "pdf" | "doc" | "image";
@@ -1024,6 +1061,7 @@ export const DEFAULT_HARNESS: HarnessSettings = {
   skillAutoLoad: true,
   notifications: true,
   safetyCopy: true,
+  updateCheck: true,
 };
 
 export type HarnessNumberKey = {
@@ -1052,7 +1090,7 @@ export const HARNESS_NUMBER_LIMITS: Record<HarnessNumberKey, HarnessNumberLimit>
   helperConcurrency: { min: 1, max: 6, integer: true },
 };
 
-export const HARNESS_BOOLEAN_KEYS: HarnessBooleanKey[] = ["skillAutoLoad", "notifications", "safetyCopy"];
+export const HARNESS_BOOLEAN_KEYS: HarnessBooleanKey[] = ["skillAutoLoad", "notifications", "safetyCopy", "updateCheck"];
 
 export const HARNESS_KEYS = Object.keys(DEFAULT_HARNESS) as Array<keyof HarnessSettings>;
 
@@ -1331,3 +1369,18 @@ export * from "./plan.ts";
 
 /** Tools that take any shell text. A yes to one command says nothing about the next, so it is never kept for a project. */
 export const SHELL_TOOLS: ReadonlySet<string> = new Set(["run_command", "run_check", "run_background"]);
+
+/** Settings for one local model. A field left out is decided from what is known about the model. */
+export interface ModelProfile {
+  /** Tools this model is not offered. */
+  toolsOff?: string[];
+  /** "short" names the tools in the instructions without describing each a second time. */
+  prompt?: "full" | "short";
+  contextWindow?: number;
+  temperature?: number;
+  maxSteps?: number;
+  turnMinutes?: number;
+  replyTimeoutMs?: number;
+  /** Speed changes turned on for this model, after measuring. None by default. */
+  speed?: string[];
+}

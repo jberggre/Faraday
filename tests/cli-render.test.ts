@@ -122,14 +122,8 @@ test("key parser handles raw text, control keys and escape sequences", () => {
 });
 
 
-test("console renderer draws the chosen V1 face", () => {
-  assert.ok(renderConsole(baseState()).join("\n").includes(".' (O) '."));
-  assert.ok(renderConsole(baseState({ face: "sparky" })).join("\n").includes("(„• ֊ •„)੭"));
-  assert.ok(renderConsole(baseState({ face: "vesper" })).join("\n").includes("(O,O)"));
-});
-
-test("faces animate, and hold still under reduced motion", () => {
-  const at = (time: number, reducedMotion: boolean) => renderConsole(baseState({ time, reducedMotion })).join("\n");
-  assert.ok(at(3.5, false).includes(".'(O)  '."));
-  assert.ok(!at(3.5, true).includes(".'(O)  '."));
+test("console renderer draws the eye as a still logo", () => {
+  const at = (time: number) => renderConsole(baseState({ time, reducedMotion: false })).join("\n");
+  assert.ok(at(0).includes(".' (O) '."));
+  assert.equal(at(3.5), at(0));
 });

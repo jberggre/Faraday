@@ -32,7 +32,8 @@ export type KeyName =
   | "ctrl+w"
   | "ctrl+x"
   | "ctrl+z"
-  | "alt+enter";
+  | "alt+enter"
+  | "paste";
 
 export interface Key {
   name: KeyName | "text";
@@ -82,6 +83,30 @@ const ESCAPE_MAP: Record<string, KeyName> = {
   "\x1b\n": "alt+enter",
 };
 
+const PASTE_START = "\x1b[200~";
+const PASTE_END = "\x1b[201~";
+
+/** Keys from successive input chunks. Pasted text arrives as one "paste" key, so its line breaks do not send it. */
+export function createKeyReader(): (chunk: string) => Key[] {
+  let pasting: string | null = null;
+  const read = (chunk: string): Key[] => {
+    if (pasting !== null) {
+      pasting += chunk;
+      const end = pasting.indexOf(PASTE_END);
+      if (end < 0) return [];
+      const text = pasting.slice(0, end);
+      const rest = pasting.slice(end + PASTE_END.length);
+      pasting = null;
+      return [{ name: "paste", text: text.replace(/\r\n?/g, "\n") }, ...read(rest)];
+    }
+    const start = chunk.indexOf(PASTE_START);
+    if (start < 0) return parseKeys(chunk);
+    pasting = "";
+    return [...parseKeys(chunk.slice(0, start)), ...read(chunk.slice(start + PASTE_START.length))];
+  };
+  return read;
+}
+
 export function parseKeys(chunk: string): Key[] {
   const keys: Key[] = [];
   let i = 0;
@@ -97,6 +122,11 @@ export function parseKeys(chunk: string): Key[] {
           matched = true;
           break;
         }
+      }
+      if (!matched && chunk[i + 1] !== "[" && chunk[i + 1] !== "O") {
+        keys.push({ name: "escape" });
+        i += 1;
+        continue;
       }
       if (!matched) {
         // Unknown escape sequence: skip CSI until its final byte.
@@ -132,11 +162,6 @@ export function parseKeys(chunk: string): Key[] {
     }
     if (CTRL_MAP[ch]) {
       keys.push({ name: CTRL_MAP[ch] });
-      i++;
-      continue;
-    }
-    if (ch === "\x1b") {
-      keys.push({ name: "escape" });
       i++;
       continue;
     }

@@ -6,7 +6,7 @@ export type PlanTaskResult =
   | { ok: true; plan: RoutedPlan }
   | { ok: false; error: string; plansOff: boolean };
 
-/** Map a failed plan request to plain English, handling FARADAY_PLANS=0 (404 "plans are off"). */
+/** Map a failed plan request to plain English, handling plans being off (404 "plans are off"). */
 export function plainPlanError(error: unknown): { message: string; plansOff: boolean } {
   const raw = error instanceof Error ? error.message : String(error);
   const off = plansOffNote(raw);

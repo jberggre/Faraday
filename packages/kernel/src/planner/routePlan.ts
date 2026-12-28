@@ -53,6 +53,49 @@ function liveCandidates(deps: RoutePlanDeps, now: string): Candidate[] {
   }));
 }
 
+/** Every step this one needs, directly or through others. */
+function ancestors(step: PlanStep, byId: Map<string, PlanStep>, seen = new Set<string>()): Set<string> {
+  for (const dep of step.dependsOn) {
+    if (seen.has(dep)) continue;
+    seen.add(dep);
+    const next = byId.get(dep);
+    if (next) ancestors(next, byId, seen);
+  }
+  return seen;
+}
+
+/**
+ * How many already-placed steps each provider has that could run at the same time as `step`
+ * (neither needs the other). Steps placed on this computer are not counted.
+ */
+export function sideBySide(step: PlanStep, placed: ReadonlyArray<PlanStep & { provider: string }>): Map<string, number> {
+  const byId = new Map<string, PlanStep>(placed.map((s) => [s.id, s]));
+  const mine = ancestors(step, byId);
+  const load = new Map<string, number>();
+  for (const other of placed) {
+    // A check is short and follows its build, so it does not count against its provider.
+    if (other.provider === LOCAL || other.id === step.id || other.id.includes("-verify") || mine.has(other.id) || ancestors(other, byId).has(step.id)) continue;
+    load.set(other.provider, (load.get(other.provider) ?? 0) + 1);
+  }
+  return load;
+}
+
+/** The router's pick, taking the least busy providers first, so parts that can run together are shared out. */
+export function routeSpread(step: RouteStep, candidates: Candidate[], load: Map<string, number>, cfg: RoutingConfig, now: string): ReturnType<typeof route> {
+  const levels = [...new Set(candidates.map((c) => load.get(c.providerId) ?? 0))].sort((a, b) => a - b);
+  for (const level of levels) {
+    const result = route(step, candidates.filter((c) => (load.get(c.providerId) ?? 0) <= level), cfg, now);
+    if ("model" in result) return result;
+  }
+  return route(step, candidates, cfg, now);
+}
+
+/** What this computer cannot do inside a plan: its plan steps only read. */
+export const LOCAL_CANNOT: Partial<Record<StepKind, string>> = {
+  build: "this computer can't change files inside a plan, so this part will not run; choose a provider or do it as a Build job",
+  web: "this computer can't look things up on the web inside a plan, so this part will not run",
+};
+
 /** Routes one step among the given candidates and, when a provider is chosen, reserves its estimate. */
 function place(
   deps: RoutePlanDeps,
@@ -61,17 +104,22 @@ function place(
   kind: StepKind,
   candidates: Candidate[],
   now: string,
+  load: Map<string, number>,
+  held = false,
 ): Placement {
   const est = deps.estimate(kind);
   const estimate = `${est.estUnits.requests} requests, about ${Math.max(1, Math.round(est.estDurationMs / 1000))}s`;
-  const result = route(
-    { kind, private: plan.private, estUnits: est.estUnits, estDurationMs: est.estDurationMs },
+  const result = routeSpread(
+    { kind, private: plan.private || held, estUnits: est.estUnits, estDurationMs: est.estDurationMs },
     candidates,
+    load,
     deps.cfg,
     now,
   );
   if (!("model" in result)) {
-    return { provider: LOCAL, model: LOCAL, reason: result.reason, estimate, reservedUnits: { ...ZERO_UNITS }, local: true };
+    const cannot = LOCAL_CANNOT[kind];
+    const reason = cannot ? `${result.reason}; ${cannot}` : result.reason;
+    return { provider: LOCAL, model: LOCAL, reason, estimate, reservedUnits: { ...ZERO_UNITS }, local: true };
   }
   const expiresAt = new Date(Date.parse(now) + est.estDurationMs).toISOString();
   for (const pool of deps.ledger.windowsFor(result.choice, result.model, now)) {
@@ -108,7 +156,7 @@ export function routePlan(plan: RoutingPlan, deps: RoutePlanDeps, now: string): 
   const usedIds = new Set(plan.steps.map((s) => s.id));
 
   for (const step of orderSteps(plan.steps)) {
-    const main = place(deps, plan, step.id, step.kind, liveCandidates(deps, now), now);
+    const main = place(deps, plan, step.id, step.kind, liveCandidates(deps, now), now, sideBySide(step, routed), step.private);
     routed.push(withPlacement(step, main));
     if (step.kind !== "build") continue;
 
@@ -123,7 +171,8 @@ export function routePlan(plan: RoutingPlan, deps: RoutePlanDeps, now: string): 
       verifyId = `${step.id}-verify-${suffix++}`;
     }
     usedIds.add(verifyId);
-    const verify = place(deps, plan, verifyId, "review", others, now);
+    const after: PlanStep = { id: verifyId, title: "", kind: "review", dependsOn: [step.id] };
+    const verify = place(deps, plan, verifyId, "review", others, now, sideBySide(after, routed), step.private);
     if (verify.local) {
       dropped.push(`${step.id}: no other provider above the fit floor could review it (${verify.reason})`);
       continue;
@@ -133,6 +182,7 @@ export function routePlan(plan: RoutingPlan, deps: RoutePlanDeps, now: string): 
       title: `Review: ${step.title}`.slice(0, MAX_TITLE_LENGTH),
       kind: "review",
       dependsOn: [step.id],
+      ...(step.private ? { private: true } : {}),
     };
     routed.push(withPlacement(verifyStep, verify));
   }

@@ -24,7 +24,7 @@ type SeedWindow = {
   anchor: { kind: "fixed"; calendarRule: string; timezone: string | null } | { kind: "rolling"; lengthMs: number };
 };
 
-type SeedPool = { id: string; label: string; members: string[]; windows: SeedWindow[] };
+type SeedPool = { id: string; label: string; kind?: "subscription"; members: string[]; windows: SeedWindow[] };
 
 // Limits: "published" only where the onboarding research cites an official page
 // (Gemini CLI daily, Copilot Free monthly completions). Everything else is "estimated".
@@ -98,9 +98,20 @@ function upsertIfMissing(db: DatabaseSync, key: string, value: string, now: stri
     .run(key, value, now);
 }
 
+/**
+ * A helper with no published limit still needs a pool, or the router can never pick it: Claude Code had none,
+ * so a plan could only ever go to one provider.
+ */
+function ownPlanPools(): SeedPool[] {
+  const covered = new Set(SEED_POOLS.flatMap((pool) => pool.members));
+  return HELPER_ADAPTERS
+    .filter((a) => a.kind !== "web" && !covered.has(a.id))
+    .map((a) => ({ id: `pool-${a.id}-plan`, label: `${a.name}, your own plan`, kind: "subscription", members: [a.id], windows: [] }));
+}
+
 function seedPools(db: DatabaseSync): void {
-  for (const pool of SEED_POOLS) {
-    db.prepare("INSERT OR IGNORE INTO pool (id, label, kind) VALUES (?, ?, 'free')").run(pool.id, pool.label);
+  for (const pool of [...SEED_POOLS, ...ownPlanPools()]) {
+    db.prepare("INSERT OR IGNORE INTO pool (id, label, kind) VALUES (?, ?, ?)").run(pool.id, pool.label, pool.kind ?? "free");
     for (const provider of pool.members) {
       db.prepare("INSERT OR IGNORE INTO pool_member (pool_id, provider, model) VALUES (?, ?, '*')")
         .run(pool.id, provider);

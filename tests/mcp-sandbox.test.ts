@@ -128,7 +128,7 @@ test("the MCP sandbox hides detected Freebuff and DeepAI programs with an empty 
     chmodSync(fake, 0o755);
     process.env.PATH = `${bin}:${previous ?? ""}`;
     assert.ok(wrapperInstallPaths().includes(fake));
-    const args = mcpSandboxArgs({ workspaceRoot: "/var/tmp/ws-y", home: "/var/tmp/home-y", file: "/bin/true", args: [], network: false, hiddenFiles: wrapperInstallPaths() });
+    const args = mcpSandboxArgs({ workspaceRoot: "/var/tmp/ws-y", home: "/var/tmp/home-y", file: "/bin/true", args: [bin], network: false, hiddenFiles: wrapperInstallPaths() });
     const at = args.indexOf(fake);
     assert.ok(at > 0 && args[at - 2] === "--ro-bind" && args[at - 1] === "/dev/null", "the program is bound over with /dev/null");
   } finally {

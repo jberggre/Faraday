@@ -5,8 +5,8 @@ import type { Approval, OwnerQuestion, RunMode, AccessMode, RouteName } from "@f
 import type { NebulaMood } from "@faraday/nebula";
 import { PALETTE, paint, paintBg, padAnsi, truncateAnsi, visibleWidth, wrapPlain, sideBySide } from "./theme.ts";
 import type { ColorDepth } from "./theme.ts";
-import { renderFace } from "./emblem.ts";
-import type { FaceName } from "./emblem.ts";
+import { cleanText, columns, showHidden, takeColumns } from "./text.ts";
+import { renderEye } from "./emblem.ts";
 import { COMPACT_MIN_WIDTH, renderCompactBrand, renderWordmark } from "./wordmark.ts";
 
 export interface TranscriptItem {
@@ -35,6 +35,8 @@ export interface OverlayState {
   question?: OwnerQuestion;
   input?: string;
   tab?: string;
+  /** Lines scrolled down in a long overlay. */
+  scroll?: number;
 }
 
 export interface ConsoleRenderState {
@@ -43,7 +45,6 @@ export interface ConsoleRenderState {
   depth: ColorDepth;
   reducedMotion: boolean;
   time: number;
-  face?: FaceName;
   mood: NebulaMood;
   sessionId: string;
   sessionTitle: string;
@@ -62,10 +63,10 @@ export interface ConsoleRenderState {
   message?: string;
   stopped?: boolean;
   viewLabel?: string;
-}
-
-function faceLines(state: ConsoleRenderState): string[] {
-  return renderFace(state.face ?? "eye", state.time, state.depth, state.reducedMotion);
+  /** Position in the composer, in characters; the end when not given. */
+  cursor?: number;
+  /** Lines scrolled up from the newest. */
+  scroll?: number;
 }
 
 function topbar(state: ConsoleRenderState): string[] {
@@ -78,7 +79,7 @@ function topbar(state: ConsoleRenderState): string[] {
       "",
     ];
   }
-  const emblem = faceLines(state);
+  const emblem = renderEye(state.depth);
   const brand = width >= COMPACT_MIN_WIDTH ? renderWordmark(state.depth) : renderCompactBrand(state.depth);
   return sideBySide(emblem, brand, 12, 2).slice(0, 4);
 }
@@ -105,7 +106,8 @@ function statusLine(state: ConsoleRenderState): string {
   ].join("");
   const cleanLeft = truncateAnsi(leftText, room);
   const gap = Math.max(0, state.width - visibleWidth(cleanLeft) - visibleWidth(right));
-  return `${styled}${" ".repeat(gap)}${right ? paint(right, state.stopped ? PALETTE.danger : PALETTE.warning, state.depth) : ""}`;
+  const shownLeft = visibleWidth(left) <= room ? styled : paint(cleanLeft, PALETTE.muted, state.depth);
+  return `${shownLeft}${" ".repeat(gap)}${right ? paint(right, state.stopped ? PALETTE.danger : PALETTE.warning, state.depth) : ""}`;
 }
 
 function composerLines(state: ConsoleRenderState): string[] {
@@ -115,20 +117,34 @@ function composerLines(state: ConsoleRenderState): string[] {
   const top = paint(`╭${"─".repeat(width - 2)}╮`, border, state.depth);
   const bottom = paint(`╰${"─".repeat(width - 2)}╯`, border, state.depth);
   const prompt = "> ";
-  const room = Math.max(1, inner - prompt.length);
-  const shown = state.composer.length > room ? `…${state.composer.slice(-(room - 1))}` : state.composer;
+  const room = Math.max(2, inner - prompt.length - 1);
+  const chars = [...state.composer].map((ch) => (ch === "\n" ? "⏎" : ch));
+  const at = Math.max(0, Math.min(chars.length, state.cursor ?? chars.length));
+  const before = chars.slice(0, at).join("");
+  const after = chars.slice(at).join("");
+  let head = before;
+  if (columns(before) > room - Math.min(columns(after), Math.floor(room / 2))) {
+    const keep = [...before];
+    while (keep.length && columns(keep.join("")) > room - Math.min(columns(after), Math.floor(room / 2)) - 1) keep.shift();
+    head = `…${keep.join("")}`;
+  }
   const cursor = state.overlay ? "" : "▌";
-  const content = `${prompt}${shown}${cursor}`;
+  const content = `${prompt}${head}${cursor}${takeColumns(after, Math.max(0, room - columns(head)))}`;
   const padded = padAnsi(content, inner);
   const middle = `${paint("│", border, state.depth)} ${paint(padded, PALETTE.bright, state.depth)} ${paint("│", border, state.depth)}`;
   return [top, middle, bottom];
 }
 
+const HINTS = ["Ctrl+Q quit", "Ctrl+K palette", "Ctrl+B nav", "Ctrl+X cancel", "PgUp scroll", "Ctrl+O history", "Ctrl+R inspect", "Ctrl+E editor"];
+
 function helpLine(state: ConsoleRenderState): string {
-  const full = "Ctrl+B nav · Ctrl+R inspect · Ctrl+K palette · Ctrl+O history · Ctrl+E editor · Ctrl+X cancel · Ctrl+Q quit";
-  const short = "Ctrl+B nav · Ctrl+K palette · Ctrl+Q quit";
-  const text = state.width >= 96 ? full : state.width >= 64 ? full.slice(0, state.width - 1) : short;
-  return paint(truncateAnsi(text, state.width), PALETTE.muted, state.depth);
+  let text = "";
+  for (const hint of HINTS) {
+    const next = text ? `${text} · ${hint}` : hint;
+    if (columns(next) > state.width) break;
+    text = next;
+  }
+  return paint(truncateAnsi(text || "^Q quit", state.width), PALETTE.muted, state.depth);
 }
 
 function renderItem(item: TranscriptItem, width: number, depth: ColorDepth): string[] {
@@ -145,7 +161,7 @@ function renderItem(item: TranscriptItem, width: number, depth: ColorDepth): str
     return out;
   }
   if (item.role === "plan") {
-    out.push(paint(truncateAnsi(item.text, width), PALETTE.accent, depth, { bold: true }));
+    for (const line of wrapPlain(item.text, width)) out.push(paint(truncateAnsi(line, width), PALETTE.accent, depth, { bold: true }));
     out.push("");
     return out;
   }
@@ -167,7 +183,7 @@ function renderItem(item: TranscriptItem, width: number, depth: ColorDepth): str
 
 function emptyHero(state: ConsoleRenderState, bodyHeight: number): string[] {
   const width = state.width;
-  const hero = bodyHeight >= 8 ? faceLines(state) : [];
+  const hero = bodyHeight >= 8 ? renderEye(state.depth) : [];
   const lines: string[] = [];
   for (let i = 0; i < Math.min(3, Math.floor((bodyHeight - hero.length - 3) / 2)); i++) lines.push("");
   const pad = Math.max(0, Math.floor((width - 11) / 2));
@@ -180,7 +196,7 @@ function emptyHero(state: ConsoleRenderState, bodyHeight: number): string[] {
   return lines;
 }
 
-function transcriptLines(state: ConsoleRenderState, bodyHeight: number): string[] {
+function allTranscriptLines(state: ConsoleRenderState, bodyHeight: number): string[] {
   const width = state.width;
   const lines: string[] = [];
   if (state.items.length === 0 && !state.liveText && !state.busy) {
@@ -198,15 +214,21 @@ function transcriptLines(state: ConsoleRenderState, bodyHeight: number): string[
     }
   }
   if (state.message) {
-    lines.push(paint(truncateAnsi(state.message, width), PALETTE.warning, state.depth));
-  }
-  if (lines.length > bodyHeight) {
-    const visible = lines.slice(lines.length - bodyHeight);
-    const hidden = lines.length - bodyHeight;
-    if (visible.length > 0) visible[0] = paint(`… ${hidden} earlier line(s)`, PALETTE.muted, state.depth);
-    return visible;
+    for (const line of wrapPlain(state.message, width)) lines.push(paint(truncateAnsi(line, width), PALETTE.warning, state.depth));
   }
   return lines;
+}
+
+function transcriptLines(state: ConsoleRenderState, bodyHeight: number): string[] {
+  const lines = allTranscriptLines(state, bodyHeight);
+  if (lines.length <= bodyHeight) return lines;
+  const scroll = Math.max(0, Math.min(state.scroll ?? 0, lines.length - bodyHeight));
+  const start = lines.length - bodyHeight - scroll;
+  const visible = lines.slice(start, start + bodyHeight);
+  const mark = (text: string): string => paint(truncateAnsi(text, state.width), PALETTE.muted, state.depth);
+  if (start > 0) visible[0] = mark(`… ${start + 1} earlier line(s) · PgUp`);
+  if (scroll > 0) visible[visible.length - 1] = mark(`… ${scroll + 1} newer line(s) · PgDn`);
+  return visible;
 }
 
 function overlayLines(overlay: OverlayState, width: number, height: number, depth: ColorDepth): string[] {
@@ -216,23 +238,25 @@ function overlayLines(overlay: OverlayState, width: number, height: number, dept
   const body: string[] = [];
   if (overlay.kind === "approval" && overlay.approval) {
     const action = overlay.approval.action;
-    body.push(paint(`[approval] ${action.summary}`, PALETTE.warning, depth, { bold: true }));
+    for (const line of wrapPlain(`[approval] ${showHidden(action.summary)}`, inner)) body.push(paint(line, PALETTE.warning, depth, { bold: true }));
     body.push(paint(`risk: ${action.risk}${action.ownerAct ? " · owner act (never covered by a grant)" : ""}`, PALETTE.muted, depth));
     body.push(paint(`tool: ${action.tool} · kind: ${action.kind}`, PALETTE.muted, depth));
     body.push("");
     body.push(paint(`${action.preview.kind}:`, PALETTE.accent, depth));
-    for (const line of wrapPlain(action.preview.body || "(no preview)", inner)) body.push(paint(truncateAnsi(line, inner), PALETTE.text, depth));
+    for (const line of wrapPlain(showHidden(action.preview.body) || "(no preview)", inner)) body.push(paint(truncateAnsi(line, inner), PALETTE.text, depth));
     body.push("");
-    body.push(paint("[y] allow once   [s] allow session   [p] allow project   [n] deny", PALETTE.accentLight, depth, { bold: true }));
+    for (const line of wrapPlain("[y] allow once   [s] allow session   [p] allow project   [n] deny", inner)) body.push(paint(line, PALETTE.accentLight, depth, { bold: true }));
   } else if (overlay.kind === "question" && overlay.question) {
-    body.push(paint(overlay.question.question, PALETTE.text, depth, { bold: true }));
+    for (const line of wrapPlain(cleanText(overlay.question.question), inner)) body.push(paint(line, PALETTE.text, depth, { bold: true }));
     if (overlay.question.options && overlay.question.options.length > 0) {
       body.push("");
-      overlay.question.options.forEach((option, index) => body.push(paint(`${index + 1}. ${option}`, PALETTE.accentLight, depth)));
+      overlay.question.options.forEach((option, index) => {
+        for (const line of wrapPlain(`${index + 1}. ${cleanText(option)}`, inner)) body.push(paint(line, PALETTE.accentLight, depth));
+      });
     }
     body.push("");
-    body.push(paint(`Answer: ${overlay.input ?? ""}▌`, PALETTE.bright, depth));
-    body.push(paint("Enter sends · Esc cancels", PALETTE.muted, depth));
+    const typed = wrapPlain(`Answer: ${cleanText(overlay.input ?? "").replace(/\n/g, "⏎")}▌`, inner);
+    for (const line of typed) body.push(paint(line, PALETTE.bright, depth));
   } else if (overlay.items && overlay.items.length > 0) {
     if (overlay.kind === "palette") {
       body.push(paint(`filter: ${overlay.input ?? ""}▌`, PALETTE.accentLight, depth));
@@ -249,9 +273,18 @@ function overlayLines(overlay: OverlayState, width: number, height: number, dept
       for (const line of wrapPlain(raw, inner)) body.push(paint(truncateAnsi(line, inner), PALETTE.text, depth));
     }
   }
-  const maxBody = Math.max(1, height - 4);
+  const maxBody = Math.max(1, height - 2);
   // An approval must never look complete when part of it is cut off.
-  const shown = body.length > maxBody ? [...body.slice(0, maxBody - 1), paint(truncateAnsi(`… ${body.length - maxBody + 1} more lines not shown. Make the window taller.`, inner), PALETTE.warning, depth)] : body;
+  let shown = body;
+  if (body.length > maxBody) {
+    const room = Math.max(1, maxBody - 1);
+    // A list keeps the selected row in view; a question starts where the answer is typed.
+    const selectedRow = (overlay.selected ?? 0) + (overlay.kind === "palette" ? 2 : 0);
+    const wanted = overlay.items?.length ? selectedRow - room + 1 : (overlay.scroll ?? (overlay.kind === "question" ? body.length : 0));
+    const start = Math.max(0, Math.min(wanted, body.length - room));
+    const note = `… ${body.length - room} more lines not shown. PgUp/PgDn scrolls.`;
+    shown = [...body.slice(start, start + room), paint(truncateAnsi(note, inner), PALETTE.warning, depth)].slice(-maxBody);
+  }
   for (const line of shown) lines.push(`${paint("│", PALETTE.border, depth)} ${padAnsi(line, inner)} ${paint("│", PALETTE.border, depth)}`);
   while (lines.length < height - 1) lines.push(`${paint("│", PALETTE.border, depth)} ${" ".repeat(inner)} ${paint("│", PALETTE.border, depth)}`);
   const footer = overlay.footer ?? "Esc closes";
@@ -259,11 +292,25 @@ function overlayLines(overlay: OverlayState, width: number, height: number, dept
   return lines.slice(0, height);
 }
 
+/** How far up the chat can be scrolled at this size. */
+export function maxScroll(state: ConsoleRenderState): number {
+  const width = Math.max(20, state.width);
+  const height = Math.max(10, state.height);
+  const top = height < 18 ? 0 : topbar({ ...state, width, height }).length;
+  const bodyHeight = Math.max(1, height - (top + 6));
+  return Math.max(0, allTranscriptLines({ ...state, width, height, items: state.items.map((item) => ({ ...item, text: cleanText(item.text) })), liveText: cleanText(state.liveText) }, bodyHeight).length - bodyHeight);
+}
+
 export function renderConsole(state: ConsoleRenderState): string[] {
   const width = Math.max(20, state.width);
   const height = Math.max(10, state.height);
   const normalized = { ...state, width, height };
-  const top = topbar(normalized);
+  normalized.items = state.items.map((item) => ({ ...item, text: cleanText(item.text), meta: item.meta === undefined ? undefined : cleanText(item.meta).replace(/\n/g, " ") }));
+  normalized.liveText = cleanText(state.liveText);
+  normalized.message = cleanText(state.message ?? "").replace(/\n/g, " ");
+  normalized.sessionTitle = cleanText(state.sessionTitle).replace(/\n/g, " ");
+  // A short window gives the logo's rows to the text.
+  const top = height < (state.overlay ? 24 : 18) ? [] : topbar(normalized);
   const header = headerLine(normalized);
   const status = statusLine(normalized);
   const composer = composerLines(normalized);

@@ -3,7 +3,7 @@
 import type { IncomingMessage } from "node:http";
 import type { RouteName, RunRequest, SessionRecord } from "@faraday/protocol";
 import type { FaradayService } from "../../../packages/kernel/src/index.ts";
-import { NO_MODEL_MESSAGE } from "../../../packages/kernel/src/models.ts";
+import { noModelMessage } from "../../../packages/kernel/src/models.ts";
 import { isLocalModel } from "../../../packages/kernel/src/reach.ts";
 import { AttachmentError, MAX_UPLOAD_BYTES, attachmentsFor, saveAttachment } from "../../../packages/kernel/src/attachments.ts";
 
@@ -46,7 +46,7 @@ export async function refuseAttachments(service: FaradayService, session: Sessio
     const files = attachmentsFor(service.dataDir, request.attachments ?? [], session.id);
     const { resolved } = await localModel(service, request.route, service.store.getWorkspace(session.workspaceId)?.private === true);
     const adapter = resolved.adapter;
-    if (service.gateway.isUnaskedDemo(resolved, request.allowDemo)) return { status: 409, message: NO_MODEL_MESSAGE };
+    if (service.gateway.isUnaskedDemo(resolved, request.allowDemo)) return { status: 409, message: noModelMessage(service.config.config.models, service.runDefaults({ route: request.route }).route === "private" || service.store.getWorkspace(session.workspaceId)?.private === true) };
     if (!isLocalModel(adapter)) return { status: 409, message: "Attached files only go to a model on this computer, and none is ready. Start Ollama, or remove the files." };
     if (files.some((file) => file.kind === "image") && (await adapter.seesImages?.()) !== true) {
       return { status: 409, message: `${adapter.model} can't see pictures, so this was not sent. Choose a model that can (for example a Gemma or a vision model), or remove the picture.` };
