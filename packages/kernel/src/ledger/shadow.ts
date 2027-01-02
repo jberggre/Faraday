@@ -4,6 +4,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type { StepKind } from "@faraday/protocol";
 import { HELPER_ADAPTERS } from "../helperRegistry.ts";
+import { LedgerStore } from "./ledgerStore.ts";
 import { openLedger } from "./openLedger.ts";
 import { loadRoutingConfig } from "./routingConfig.ts";
 import type { RoutingConfig } from "./routingConfigTypes.ts";
@@ -87,8 +88,10 @@ function automatableProvider(providerId: string): boolean {
 /** One candidate per provider that has a pool member, with its pools read at `now`. */
 export function buildShadowCandidates(db: DatabaseSync, now: string, ready?: ReadonlySet<string>): Candidate[] {
   const rows = db.prepare("SELECT DISTINCT provider FROM pool_member ORDER BY provider").all() as Array<{ provider: string }>;
+  const ledger = new LedgerStore(db);
   return rows.map(({ provider }) => ({
     providerId: provider,
+    blockedUntil: ledger.blockedUntil(provider, now),
     model: "*",
     automatable: automatableProvider(provider) && (ready === undefined || ready.has(provider)),
     pools: matchingPools(db, provider, "*").map((pool) => {

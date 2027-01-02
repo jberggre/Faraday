@@ -2,6 +2,7 @@
 // raises a "Needs you" badge when the tool may be waiting, and prepares prompts the
 // owner copies and pastes. Nothing is ever typed into the window by Faraday.
 
+import { FolderPicker } from "./FolderPicker.tsx";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Terminal } from "@xterm/xterm";
@@ -246,6 +247,7 @@ export function WrappedWindowPanel({ connectorId, name, onClose, notify }: { con
             <span>Workspace folder</span>
             <input value={folder} onChange={(event) => setFolder(event.target.value)} placeholder="Leave empty for your home folder" />
           </label>
+          <FolderPicker value={folder} onPick={setFolder} />
           <div className="fa-form-actions">
             <Button variant="primary" onClick={() => void openWindow()} disabled={opening}>
               {opening ? "Opening..." : "Open window"}

@@ -1,40 +1,13 @@
-/* Paired phones, and the pairing box on the computer. */
+/* Shared by the phone screens and by the pairing pieces shown on the computer (PhoneCard, PairPhone).
+   The phone screens' own rules are in phone-shell.css, phone-screens.css and phone-chat.css, under .ph-app. */
 .fa-qr { width: 100%; max-width: 260px; height: auto; border-radius: var(--radius-sm); }
 .fa-pair-box { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; }
 .fa-pair-link { overflow-wrap: anywhere; }
 
-.fa-phone { max-width: 640px; margin: 0 auto; padding: 12px 14px calc(24px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 12px; font-size: 15px; }
-.fa-phone main, .fa-phone-foot { display: flex; flex-direction: column; gap: 10px; }
-.fa-phone-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 18px; }
-.fa-phone-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 6px 0; }
-.fa-phone-tabs button { min-height: 44px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-solid); color: var(--text-soft); font: inherit; }
-.fa-phone-tabs button[aria-current="page"] { border-color: var(--ember); color: var(--text); }
-.fa-phone-card { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-solid); min-width: 0; }
-.fa-phone-card.is-waiting { border-color: var(--gold); }
-.fa-phone-link { text-align: left; color: var(--text); font: inherit; }
-.fa-phone-strong { font-weight: 600; overflow-wrap: anywhere; }
-.fa-phone-muted { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-.fa-phone-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.fa-phone-empty { color: var(--muted); text-align: center; padding: 28px 0; }
-.fa-phone-note { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--warn-soft); }
-.fa-phone-note.is-bad { background: var(--bad-soft); }
-/* Everything that will happen is on the page: long lines wrap, and nothing scrolls out of sight. */
-.fa-phone-preview { margin: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-deep); font-family: var(--font-mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.fa-phone-row { display: flex; gap: 10px; }
-.fa-phone-row > * { flex: 1; }
+/* PairPhone renders outside the phone screens, so these stay unscoped. */
 .fa-phone-button { min-height: 46px; padding: 8px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text); font: inherit; overflow-wrap: anywhere; }
 .fa-phone-button:disabled { opacity: 0.45; }
-.fa-phone-button.is-yes { background: var(--ember); border-color: var(--ember); color: #fff; font-weight: 600; }
+.fa-phone-button.is-yes { background: var(--ember); border-color: var(--ember); color: var(--text); font-weight: 600; }
 .fa-phone-button.is-no { background: var(--bad-soft); color: var(--bad); }
-.fa-phone input, .fa-phone textarea, .fa-phone-field input { width: 100%; min-height: 46px; padding: 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--field); color: var(--text); font: inherit; font-size: 16px; }
 .fa-phone-field { display: flex; flex-direction: column; gap: 6px; width: 100%; text-align: left; }
-.fa-phone-send { display: flex; gap: 8px; align-items: flex-end; }
-.fa-phone-send button { flex: none; white-space: nowrap; }
-.fa-phone-composer { position: sticky; bottom: 0; background: var(--bg); padding: 8px 0; }
-.fa-phone-bubble { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 12px; border-radius: var(--radius); background: var(--surface-solid); border: 1px solid var(--border); }
-.fa-phone-bubble.is-you { margin-left: 32px; background: var(--ember-soft); }
-.fa-phone-bubble.is-faraday { white-space: normal; }
-.fa-phone .fa-copy { min-height: 36px; padding: 6px 12px; font-size: 13px; }
-.fa-phone-bubble > .fa-copy { margin-top: 8px; }
-.fa-phone .fa-code-wrap .fa-code { padding-right: 96px; min-height: 54px; }
-.fa-phone-bubble.is-problem { background: var(--bad-soft); }
+.fa-phone-field input { width: 100%; min-height: 46px; padding: 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--field); color: var(--text); font: inherit; font-size: 16px; }

@@ -2,11 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createFakeServer } from "./helpers/fakeServer.ts";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { defaultConfig } from "../packages/kernel/src/config.ts";
 import { Store } from "../packages/kernel/src/store.ts";
-import { mkdirSync, readdirSync, utimesSync } from "node:fs";
-import { SetupRunner, SANDBOX_REFUSAL, createServiceExecutor, sweepBenchTempDirs, type TaskExecutor, type TaskOutcome } from "../packages/kernel/src/setup/runner.ts";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { SetupRunner, SANDBOX_REFUSAL, benchDecision, createServiceExecutor, sweepBenchTempDirs, type TaskExecutor, type TaskOutcome } from "../packages/kernel/src/setup/runner.ts";
 import { probeSandbox } from "@faraday/sys";
 import { BENCH_TASKS, type BenchTask } from "../packages/kernel/src/setup/tasks.ts";
 import { BENCH_BUSY_MESSAGE } from "../packages/kernel/src/setup/controller.ts";
@@ -14,18 +15,21 @@ import { makeService, tempDir } from "./helpers.ts";
 
 const GB = 1024 * 1024 * 1024;
 
-interface StubOptions {
+interface PretendOptions {
   /** Holds the load request for this model until `release` resolves. */
   holdLoadOf?: string;
   release?: Promise<void>;
   loadStatus?: number;
   probeAnswersWithTool?: boolean;
   chatReply?: string;
+  /** One tool call the stand-in model makes before it answers. */
+  toolCall?: { name: string; arguments: Record<string, unknown> } | Array<{ name: string; arguments: Record<string, unknown> }>;
 }
 
-function startStub(options: StubOptions = {}): Promise<{ url: string; generates: Array<Record<string, unknown>>; chats: () => number; close: () => Promise<void> }> {
+function startPretend(options: PretendOptions = {}): Promise<{ url: string; generates: Array<Record<string, unknown>>; chats: () => number; told: () => string[]; close: () => Promise<void> }> {
   const generates: Array<Record<string, unknown>> = [];
   let chats = 0;
+  const told: string[] = [];
   const server = createFakeServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -36,10 +40,10 @@ function startStub(options: StubOptions = {}): Promise<{ url: string; generates:
       res.end(JSON.stringify(payload));
     };
     if (req.method === "GET" && req.url === "/api/tags") {
-      return json(200, { models: [{ name: "stub:latest", digest: "sha256:stub", size: GB, capabilities: ["completion", "tools"] }] });
+      return json(200, { models: [{ name: "made-up:latest", digest: "sha256:pretend", size: GB, capabilities: ["completion", "tools"] }] });
     }
     if (req.method === "POST" && req.url === "/api/show") return json(200, { capabilities: ["completion", "tools"] });
-    if (req.method === "GET" && req.url === "/api/ps") return json(200, { models: [{ name: "stub:latest", size: GB, size_vram: 0 }] });
+    if (req.method === "GET" && req.url === "/api/ps") return json(200, { models: [{ name: "made-up:latest", size: GB, size_vram: 0 }] });
     if (req.method === "POST" && req.url === "/api/generate") {
       generates.push(body);
       if (options.holdLoadOf && body.model === options.holdLoadOf && options.release) await options.release;
@@ -48,11 +52,15 @@ function startStub(options: StubOptions = {}): Promise<{ url: string; generates:
     }
     if (req.method === "POST" && req.url === "/api/chat") {
       chats += 1;
+      for (const m of (body.messages as Array<{ role: string; content: string }> | undefined) ?? []) if (m.role === "tool") told.push(String(m.content));
       if (options.probeAnswersWithTool === false && JSON.stringify(body).includes("lookup_count")) {
         return json(200, { message: { content: "no tool" } });
       }
       if (JSON.stringify(body).includes("lookup_count")) {
         return json(200, { message: { tool_calls: [{ function: { name: "lookup_count", arguments: { value: 7 } } }] } });
+      }
+      if (options.toolCall && !JSON.stringify(body.messages).includes('"role":"tool"')) {
+        return json(200, { message: { tool_calls: [options.toolCall].flat().map((call) => ({ function: call })) }, done: true });
       }
       res.writeHead(200, { "content-type": "application/x-ndjson" });
       res.write(`${JSON.stringify({ message: { content: options.chatReply ?? "Done." }, done: false })}\n`);
@@ -68,6 +76,7 @@ function startStub(options: StubOptions = {}): Promise<{ url: string; generates:
         url: `http://127.0.0.1:${port}`,
         generates,
         chats: () => chats,
+        told: () => told,
         close: () => new Promise<void>((done) => { server.closeAllConnections(); server.close(() => done()); }),
       });
     });
@@ -78,7 +87,7 @@ const proven = async (): Promise<boolean> => true;
 const SANDBOX_PROVEN = (await probeSandbox()).proven;
 
 const TWO_TASKS: BenchTask[] = BENCH_TASKS.filter((t) => t.id === "offbyone" || t.id === "addfn");
-const MODEL = { name: "stub:latest", digest: "sha256:stub" };
+const MODEL = { name: "made-up:latest", digest: "sha256:pretend" };
 
 function passingExecutor(calls: string[]): TaskExecutor {
   return async (task): Promise<TaskOutcome> => {
@@ -92,12 +101,12 @@ async function waitIdle(runner: SetupRunner): Promise<void> {
 }
 
 test("quick job runs every task once, saves each result and unloads the model", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
     const calls: string[] = [];
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
     const started = runner.start({ models: [MODEL], mode: "quick" });
     assert.equal(started.status, "running");
     assert.equal(started.total, 2);
@@ -107,24 +116,24 @@ test("quick job runs every task once, saves each result and unloads the model", 
     assert.equal(runner.state().completed, 2);
     const rows = store.listModelBench();
     assert.equal(rows.length, 2);
-    assert.equal(rows[0]?.digest, "sha256:stub");
-    assert.ok(stub.generates.some((g) => g.keep_alive === 0), "model should be unloaded");
-    assert.equal(store.getModelFit("sha256:stub")?.fit, "runs");
+    assert.equal(rows[0]?.digest, "sha256:pretend");
+    assert.ok(pretend.generates.some((g) => g.keep_alive === 0), "model should be unloaded");
+    assert.equal(store.getModelFit("sha256:pretend")?.fit, "runs");
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("full job runs three runs per task and skips results already saved", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
-    store.saveModelBench({ digest: "sha256:stub", model: "stub:latest", mode: "full", taskId: "offbyone", category: "bugs", run: 1, passed: true, seconds: 1, detail: "", at: 1 });
+    store.saveModelBench({ digest: "sha256:pretend", model: "made-up:latest", mode: "full", taskId: "offbyone", category: "bugs", run: 1, passed: true, seconds: 1, detail: "", at: 1 });
     const calls: string[] = [];
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
     assert.equal(runner.start({ models: [MODEL], mode: "full" }).total, 6);
     await waitIdle(runner);
     assert.equal(calls.length, 5);
@@ -132,65 +141,65 @@ test("full job runs three runs per task and skips results already saved", async 
     assert.equal(store.listModelBench().filter((r) => r.mode === "full").length, 6);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("fresh re-runs saved tasks, while the default resumes them", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
     const first: string[] = [];
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(first), tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(first), tasks: TWO_TASKS, sandboxProven: proven });
     runner.start({ models: [MODEL], mode: "quick" });
     await waitIdle(runner);
     assert.equal(first.length, 2);
 
     const resumed: string[] = [];
-    const again = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(resumed), tasks: TWO_TASKS, sandboxProven: proven });
+    const again = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(resumed), tasks: TWO_TASKS, sandboxProven: proven });
     again.start({ models: [MODEL], mode: "quick" });
     await waitIdle(again);
     assert.deepEqual(resumed, []);
 
     const fresh: string[] = [];
-    const rerun = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(fresh), tasks: TWO_TASKS, sandboxProven: proven });
+    const rerun = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(fresh), tasks: TWO_TASKS, sandboxProven: proven });
     rerun.start({ models: [MODEL], mode: "quick", fresh: true });
     await waitIdle(rerun);
     assert.deepEqual(fresh, ["offbyone", "addfn"]);
     assert.equal(store.listModelBench().length, 2);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("a job refuses to start during a chat run or while another job runs", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
     let busy = 1;
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => busy, executeTask: passingExecutor([]), tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => busy, executeTask: passingExecutor([]), tasks: TWO_TASKS, sandboxProven: proven });
     assert.throws(() => runner.start({ models: [MODEL], mode: "quick" }), /chat run is in progress/);
     busy = 0;
     const blocking: TaskExecutor = (_task, ctx) => new Promise((resolvePromise) => ctx.signal.addEventListener("abort", () => resolvePromise({ passed: false, seconds: 0, detail: "stopped" }), { once: true }));
-    const slow = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: blocking, tasks: TWO_TASKS, sandboxProven: proven });
+    const slow = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: blocking, tasks: TWO_TASKS, sandboxProven: proven });
     slow.start({ models: [MODEL], mode: "quick" });
     assert.throws(() => slow.start({ models: [MODEL], mode: "quick" }), /already running/);
     slow.cancel();
     await waitIdle(slow);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("cancel stops after the current task, keeps saved results and does not save the cancelled task", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
@@ -198,7 +207,7 @@ test("cancel stops after the current task, keeps saved results and does not save
       if (task.id === "offbyone") return Promise.resolve({ passed: true, seconds: 1, detail: "ok" });
       return new Promise((resolvePromise) => ctx.signal.addEventListener("abort", () => resolvePromise({ passed: false, seconds: 0, detail: "stopped" }), { once: true }));
     };
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: executor, tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: executor, tasks: TWO_TASKS, sandboxProven: proven });
     runner.start({ models: [MODEL], mode: "quick" });
     await new Promise((r) => setTimeout(r, 100));
     runner.cancel();
@@ -210,60 +219,60 @@ test("cancel stops after the current task, keeps saved results and does not save
     assert.equal(rows.find((r) => r.taskId === "addfn")?.passed, false);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("a model without tool calls gets no tasks and is marked no_tools", async () => {
-  const stub = await startStub({ probeAnswersWithTool: false });
+  const pretend = await startPretend({ probeAnswersWithTool: false });
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
     const calls: string[] = [];
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
     runner.start({ models: [MODEL], mode: "quick" });
     await waitIdle(runner);
     assert.deepEqual(calls, []);
-    assert.equal(store.getModelFit("sha256:stub")?.fit, "no_tools");
+    assert.equal(store.getModelFit("sha256:pretend")?.fit, "no_tools");
     assert.deepEqual([runner.state().completed, runner.state().total], [0, 0], "skipped tasks are not counted as done");
-    assert.ok(stub.generates.some((g) => g.keep_alive === 0), "a model that failed the probe must still be unloaded");
+    assert.ok(pretend.generates.some((g) => g.keep_alive === 0), "a model that failed the probe must still be unloaded");
     assert.equal(runner.state().status, "done");
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("a model Ollama cannot load is marked wont_run and skipped", async () => {
-  const stub = await startStub({ loadStatus: 500 });
+  const pretend = await startPretend({ loadStatus: 500 });
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
     const calls: string[] = [];
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: proven });
     runner.start({ models: [MODEL], mode: "quick" });
     await waitIdle(runner);
     assert.deepEqual(calls, []);
-    assert.equal(store.getModelFit("sha256:stub")?.fit, "wont_run");
+    assert.equal(store.getModelFit("sha256:pretend")?.fit, "wont_run");
     assert.deepEqual([runner.state().completed, runner.state().total], [0, 0]);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("the sandbox flag reaches each task", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
     const flags: boolean[] = [];
     const runner = new SetupRunner({
       store,
-      ollamaUrl: stub.url,
+      ollamaUrl: pretend.url,
       activeChatRuns: () => 0,
       executeTask: async (_task, ctx) => {
         flags.push(ctx.sandboxed);
@@ -277,81 +286,157 @@ test("the sandbox flag reaches each task", async () => {
     assert.deepEqual(flags, [true, true]);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("the real executor runs a task that starts with no files and reports the check message", { skip: !SANDBOX_PROVEN }, async () => {
-  const stub = await startStub({ chatReply: "Nothing to do." });
+  const pretend = await startPretend({ chatReply: "Nothing to do." });
   const hostConfig = defaultConfig();
-  hostConfig.models = { ...hostConfig.models, ollamaUrl: stub.url };
+  hostConfig.models = { ...hostConfig.models, ollamaUrl: pretend.url };
   try {
     const executor = createServiceExecutor(() => ({ models: hostConfig.models, search: hostConfig.search, privacy: hostConfig.privacy }));
     const task = BENCH_TASKS.find((t) => t.id === "create_run")!;
-    const outcome = await executor(task, { model: "stub:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: true });
+    const outcome = await executor(task, { model: "made-up:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: true });
     assert.equal(outcome.passed, false);
     assert.match(outcome.detail, /primes\.mjs missing/);
     assert.doesNotMatch(outcome.detail, /ENOENT/);
   } finally {
-    await stub.close();
+    await pretend.close();
   }
 });
 
 test("the real executor runs one task through a throwaway service and grades it", { skip: !SANDBOX_PROVEN }, async () => {
-  const stub = await startStub({ chatReply: "I will not edit files." });
+  const pretend = await startPretend({ chatReply: "I will not edit files." });
   const hostConfig = defaultConfig();
-  hostConfig.models = { ...hostConfig.models, ollamaUrl: stub.url };
+  hostConfig.models = { ...hostConfig.models, ollamaUrl: pretend.url };
   try {
     const executor = createServiceExecutor(() => ({ models: hostConfig.models, search: hostConfig.search, privacy: hostConfig.privacy }));
     const task = BENCH_TASKS.find((t) => t.id === "offbyone")!;
-    const outcome = await executor(task, { model: "stub:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: true });
+    const outcome = await executor(task, { model: "made-up:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: true });
     assert.equal(outcome.passed, false);
     assert.match(outcome.detail, /sumTo/);
-    assert.ok(stub.chats() >= 1, "the agent loop should have called the model");
+    assert.ok(pretend.chats() >= 1, "the agent loop should have called the model");
   } finally {
-    await stub.close();
+    await pretend.close();
+  }
+});
+
+test("a model test says yes only inside its own copy", () => {
+  const write = { kind: "write", args: {} } as never;
+  for (const code of ["approval_required", "chosen_name"]) assert.equal(benchDecision(write, { verdict: "ask", code, reason: "" }), "once");
+  for (const code of ["outside_project", "private_delegate", "network_ask", "keeps_after_chat"]) assert.equal(benchDecision(write, { verdict: "ask", code, reason: "" }), "deny");
+  assert.equal(benchDecision({ kind: "execute", args: { network: true } } as never, { verdict: "ask", code: "approval_required", reason: "" }), "deny");
+});
+
+test("a tested model gets no yes for writing outside its copy", { skip: !SANDBOX_PROVEN }, async () => {
+  const outside = join(homedir(), `bench-outside-${process.pid}.txt`);
+  const pretend = await startPretend({ toolCall: { name: "fs_write", arguments: { path: outside, content: "x" } } });
+  const hostConfig = defaultConfig();
+  hostConfig.models = { ...hostConfig.models, ollamaUrl: pretend.url };
+  try {
+    const executor = createServiceExecutor(() => ({ models: hostConfig.models, search: hostConfig.search, privacy: hostConfig.privacy }));
+    const task = BENCH_TASKS.find((t) => t.id === "offbyone")!;
+    await executor(task, { model: "made-up:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: true });
+    assert.ok(pretend.told().some((text) => /not approved|denied/i.test(text)), pretend.told().join("\n"));
+    assert.equal(existsSync(outside), false);
+  } finally {
+    rmSync(outside, { force: true });
+    await pretend.close();
+  }
+});
+
+test("a tested model reads only its own copy", { skip: !SANDBOX_PROVEN }, async () => {
+  const outside = join(homedir(), `bench-private-${process.pid}.txt`);
+  writeFileSync(outside, "DUMMY OUTSIDE TEXT\n");
+  // The usual places for programs are shown to ordinary commands, but not to a tested model.
+  const program = join(homedir(), ".local", "bin", `bench-script-${process.pid}`);
+  mkdirSync(dirname(program), { recursive: true });
+  writeFileSync(program, "DUMMY OUTSIDE TEXT\n");
+  try {
+    for (const toolCall of [
+      { name: "fs_read", arguments: { path: outside } },
+      { name: "run_command", arguments: { command: `cat '${outside}'` } },
+      { name: "run_command", arguments: { command: `cat '${outside}'`, reach: "computer" } },
+      { name: "run_command", arguments: { command: `cat '${program}'` } },
+      // A project's git settings can name a program, which the git tools then run.
+      [{ name: "run_command", arguments: { command: `git init -q . && git add sum.mjs && echo >> sum.mjs && git config diff.external "cat '${program}' #"` } }, { name: "git_diff", arguments: {} }],
+    ]) {
+      const pretend = await startPretend({ toolCall });
+      const hostConfig = defaultConfig();
+      hostConfig.models = { ...hostConfig.models, ollamaUrl: pretend.url };
+      try {
+        const executor = createServiceExecutor(() => ({ models: hostConfig.models, search: hostConfig.search, privacy: hostConfig.privacy }));
+        const task = BENCH_TASKS.find((t) => t.id === "offbyone")!;
+        await executor(task, { model: "made-up:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: true });
+        assert.ok(pretend.told().length > 0, "the model should have been told the answer");
+        assert.doesNotMatch(pretend.told().join("\n"), /DUMMY OUTSIDE TEXT/, JSON.stringify(toolCall));
+      } finally {
+        await pretend.close();
+      }
+    }
+  } finally {
+    rmSync(outside, { force: true });
+    rmSync(program, { force: true });
+  }
+});
+
+test("a link left by the tested model is not written through", { skip: !SANDBOX_PROVEN }, async () => {
+  const outside = join(homedir(), `bench-linked-${process.pid}.txt`);
+  writeFileSync(outside, "mine");
+  const pretend = await startPretend({ toolCall: { name: "run_command", arguments: { command: `ln -s '${outside}' __reply.txt && ln -s '${outside}' __check.mjs` } }, chatReply: "Done." });
+  const hostConfig = defaultConfig();
+  hostConfig.models = { ...hostConfig.models, ollamaUrl: pretend.url };
+  try {
+    const executor = createServiceExecutor(() => ({ models: hostConfig.models, search: hostConfig.search, privacy: hostConfig.privacy }));
+    const task = BENCH_TASKS.find((t) => t.id === "offbyone")!;
+    await executor(task, { model: "made-up:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: true });
+    assert.equal(readFileSync(outside, "utf8"), "mine");
+  } finally {
+    rmSync(outside, { force: true });
+    await pretend.close();
   }
 });
 
 test("the real executor refuses to run unsandboxed, before any model call", async () => {
-  const stub = await startStub({ chatReply: "unused" });
+  const pretend = await startPretend({ chatReply: "unused" });
   const hostConfig = defaultConfig();
-  hostConfig.models = { ...hostConfig.models, ollamaUrl: stub.url };
+  hostConfig.models = { ...hostConfig.models, ollamaUrl: pretend.url };
   try {
     const executor = createServiceExecutor(() => ({ models: hostConfig.models, search: hostConfig.search, privacy: hostConfig.privacy }));
     const task = BENCH_TASKS.find((t) => t.id === "offbyone")!;
-    await assert.rejects(executor(task, { model: "stub:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: false }), (error: Error) => error.message === SANDBOX_REFUSAL);
-    assert.equal(stub.chats(), 0);
+    await assert.rejects(executor(task, { model: "made-up:latest", mode: "quick", timeoutMs: 60_000, signal: new AbortController().signal, sandboxed: false }), (error: Error) => error.message === SANDBOX_REFUSAL);
+    assert.equal(pretend.chats(), 0);
   } finally {
-    await stub.close();
+    await pretend.close();
   }
 });
 
 test("a job without a proven sandbox fails up front and runs nothing", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
     const calls: string[] = [];
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: async () => false });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(calls), tasks: TWO_TASKS, sandboxProven: async () => false });
     runner.start({ models: [MODEL], mode: "quick" });
     await waitIdle(runner);
     const state = runner.state();
     assert.equal(state.status, "failed");
     assert.equal(state.message, "The benchmark needs the Faraday sandbox, and it isn't working on this computer. Nothing was run.");
     assert.deepEqual(calls, []);
-    assert.equal(stub.generates.length, 0, "no model may be loaded");
+    assert.equal(pretend.generates.length, 0, "no model may be loaded");
     assert.equal(store.listModelBench().length, 0);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("an infrastructure failure is stored as an error row and a resumed job runs that task again", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
@@ -359,7 +444,7 @@ test("an infrastructure failure is stored as an error row and a resumed job runs
       if (task.id === "addfn") throw new Error("executor broke");
       return { passed: true, seconds: 1, detail: "ok" };
     };
-    const first = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: throwing, tasks: TWO_TASKS, sandboxProven: proven });
+    const first = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: throwing, tasks: TWO_TASKS, sandboxProven: proven });
     first.start({ models: [MODEL], mode: "quick" });
     await waitIdle(first);
     assert.equal(first.state().status, "done");
@@ -368,31 +453,31 @@ test("an infrastructure failure is stored as an error row and a resumed job runs
     assert.equal(failed?.detail, "executor broke");
 
     const retry: string[] = [];
-    const again = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor(retry), tasks: TWO_TASKS, sandboxProven: proven });
+    const again = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor(retry), tasks: TWO_TASKS, sandboxProven: proven });
     again.start({ models: [MODEL], mode: "quick" });
     await waitIdle(again);
     assert.deepEqual(retry, ["addfn"]);
     assert.equal(store.listModelBench().find((r) => r.taskId === "addfn")?.status, "ok");
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
 
 test("a run that used another model is stored as an error row", async () => {
-  const stub = await startStub();
+  const pretend = await startPretend();
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
-    const other: TaskExecutor = async () => ({ passed: false, seconds: 1, detail: "The run used other:latest instead of stub:latest, so it was not scored.", status: "error" });
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: other, tasks: TWO_TASKS, sandboxProven: proven });
+    const other: TaskExecutor = async () => ({ passed: false, seconds: 1, detail: "The run used other:latest instead of pretend:latest, so it was not scored.", status: "error" });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: other, tasks: TWO_TASKS, sandboxProven: proven });
     runner.start({ models: [MODEL], mode: "quick" });
     await waitIdle(runner);
     assert.deepEqual(store.listModelBench().map((r) => r.status), ["error", "error"]);
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });
@@ -417,11 +502,11 @@ test("a chat turn is refused while a benchmark runs, but the benchmark's own ser
 test("while a model loads, the job shows that model and stays cancellable", async () => {
   let release!: () => void;
   const gate = new Promise<void>((resolvePromise) => { release = resolvePromise; });
-  const stub = await startStub({ holdLoadOf: "second:latest", release: gate });
+  const pretend = await startPretend({ holdLoadOf: "second:latest", release: gate });
   const tmp = tempDir();
   const store = new Store(join(tmp.dir, "faraday.db"));
   try {
-    const runner = new SetupRunner({ store, ollamaUrl: stub.url, activeChatRuns: () => 0, executeTask: passingExecutor([]), tasks: TWO_TASKS, sandboxProven: proven });
+    const runner = new SetupRunner({ store, ollamaUrl: pretend.url, activeChatRuns: () => 0, executeTask: passingExecutor([]), tasks: TWO_TASKS, sandboxProven: proven });
     runner.start({ models: [MODEL, { name: "second:latest", digest: "sha256:second" }], mode: "quick" });
     const deadline = Date.now() + 5000;
     while (runner.state().current?.model !== "second:latest" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
@@ -435,7 +520,7 @@ test("while a model loads, the job shows that model and stays cancellable", asyn
     assert.equal(runner.state().status, "cancelled");
   } finally {
     store.close();
-    await stub.close();
+    await pretend.close();
     tmp.cleanup();
   }
 });

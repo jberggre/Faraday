@@ -1,3 +1,5 @@
+import { ProjectSettings } from "../ProjectSettings.tsx";
+import { FolderPicker } from "../FolderPicker.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { showPendingApproval, useFollowChat } from "../useFollowChat.ts";
 import { RunActivity } from "../RunActivity.tsx";
@@ -6,20 +8,24 @@ import { emptySession } from "../emptySession.ts";
 import type { ReactNode } from "react";
 import { WorkspaceChips } from "./WorkspaceChips.tsx";
 import { Starters } from "./Starters.tsx";
-import type { Artifact, AttachmentRef, BootstrapState, FaradayEvent, OllamaModelInfo, OwnerQuestion, RouteName, RunMode } from "@faraday/protocol";
-import { RUN_MODES, ROUTES } from "@faraday/protocol";
-import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from "../api.ts";
+import type { Artifact, AttachmentRef, BootstrapState, FaradayEvent, ModelTarget, OwnerQuestion, RouteName, RunMode } from "@faraday/protocol";
+import { RUN_MODES } from "@faraday/protocol";
+import { apiDelete, apiPatch, apiPost, apiPut } from "../api.ts";
 import { ApprovalCard } from "../ApprovalCard.tsx";
 import { HandoffCard } from "../HandoffCard.tsx";
 import { SessionPlanCard } from "../PlanCard.tsx";
 import { createPlan, probePlansEnabled } from "../planApi.ts";
 import { requestPlan } from "../planTaskFlow.ts";
+import { groupSessions } from "../sessionTree.ts";
+import { shouldSplit } from "../planTaskFlow.ts";
 import type { NotifyFn, Page, SessionDetail } from "../types.ts";
 import { SidebarRail, UtilityPanel } from "../panel/UtilityPanel.tsx";
 import { sideChatIds } from "../panel/shared.ts";
 import { isNoModelError, isStepLimit, plainSendError } from "../sendError.ts";
 import { sendFirstMessage } from "../firstSend.ts";
 import { SlashCommands, parseSave, saveCommand } from "../SlashCommands.tsx";
+import { ModelPicker, useResources } from "../ModelPicker.tsx";
+import { chooseModel, whoAnswered, type PickerChat } from "../modelPickerModel.ts";
 import { PendingChips, SentChips, useNoStrayDrops, usePendingFiles, type PendingFiles } from "../Attachments.tsx";
 import { usePanelLayout } from "../panel/usePanelLayout.ts";
 import { Badge, Button, Card, CopyButton, EmptyState, Icon, MarkdownText, fmtTime, statusTone, timeAgo } from "../ui.tsx";
@@ -45,13 +51,6 @@ const MODE_HELP: Record<RunMode, string> = {
   review: "Review: reads the work and reports on it. It does not edit files.",
   ask: "Ask: answers questions about the project. It does not edit files.",
   research: "Research: looks up and summarizes information. It does not edit files.",
-};
-
-const ROUTE_LABEL: Record<RouteName, string> = {
-  auto: "Auto",
-  deep: "Most capable",
-  fast: "Quick",
-  private: "This computer only",
 };
 
 // Plain-words names for the internal tool calls shown in the chat. The raw name stays in the tooltip.
@@ -95,11 +94,7 @@ function Composer({
   placeholder,
   mode,
   setMode,
-  route,
-  setRoute,
-  model,
-  models,
-  setModel,
+  modelPicker,
   trustPill,
   busy,
   running,
@@ -121,11 +116,7 @@ function Composer({
   placeholder: string;
   mode: RunMode;
   setMode: (mode: RunMode) => void;
-  route: RouteName;
-  setRoute: (route: RouteName) => void;
-  model: string;
-  models: OllamaModelInfo[];
-  setModel: (model: string) => void;
+  modelPicker: ReactNode;
   trustPill: ReactNode;
   busy: boolean;
   running?: boolean;
@@ -226,27 +217,7 @@ function Composer({
               ))}
             </select>
           </label>
-          <label className="fa-select-wrap" title="Model route">
-            <span className="fa-select-label">Route</span>
-            <select value={route} onChange={(e) => setRoute(e.target.value as RouteName)} aria-label="Route">
-              {ROUTES.map((item) => (
-                <option key={item} value={item}>
-                  {ROUTE_LABEL[item]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="fa-select-wrap" title="Model that runs on this computer (used by the This computer only route)">
-            <span className="fa-select-label">Model</span>
-            <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model">
-              {model && !models.some((item) => item.name === model) && <option value={model}>{model}</option>}
-              {models.map((item) => (
-                <option key={item.name} value={item.name}>
-                  {item.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          {modelPicker}
           {trustPill}
         </div>
         <div className="fa-composer-right">
@@ -414,7 +385,9 @@ export function WorkPage({
   const [text, setText] = useState("");
   const [landingWorkspace, setLandingWorkspace] = useState<string>(state.workspaces[0]?.id ?? "");
   const [showAdd, setShowAdd] = useState(false);
+  const [settingsFor, setSettingsFor] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
   const [renameDraft, setRenameDraft] = useState("");
   const beginRename = (id: string, title: string) => {
     setRenamingId(id);
@@ -486,10 +459,11 @@ export function WorkPage({
     setStopping(true);
     try {
       await apiPost(`/runs/${runId}/cancel`);
-      await refresh();
     } catch (error) {
       notify(error instanceof Error ? error.message : String(error), "error");
     } finally {
+      // Also after a refusal: a job that already ended should stop looking as if it were running.
+      await refresh();
       setStopping(false);
     }
   };
@@ -504,27 +478,30 @@ export function WorkPage({
     }
   };
 
-  // Installed local models for the composer dropdown. Saving sets the default local model.
-  const [localModels, setLocalModels] = useState<OllamaModelInfo[]>([]);
-  const [localModel, setLocalModel] = useState(state.config.models.localModel);
-  useEffect(() => {
-    apiGet<{ models: OllamaModelInfo[] }>("/models/local")
-      .then((result) => setLocalModels(result.models.filter((m) => !/embed/i.test(m.name))))
-      .catch(() => setLocalModels([]));
-  }, []);
-  useEffect(() => {
-    setLocalModel(state.config.models.localModel);
-  }, [state.config.models.localModel]);
-  const files = usePendingFiles(chatKey, { route, workspaceId: detail?.session.workspaceId ?? (landingWorkspace || (state.workspaces[0]?.id ?? "")), model: localModel });
-  const changeModel = async (next: string) => {
-    setLocalModel(next);
+  // Who answers: this chat's pick, or for the next new chat the one made on the first screen.
+  const [resources, loadResources] = useResources();
+  const [newTarget, setNewTarget] = useState<ModelTarget | undefined>(undefined);
+  const target = detail ? detail.session.target : newTarget;
+  const localModel = state.config.models.localModel;
+  const files = usePendingFiles(chatKey, { route, workspaceId: detail?.session.workspaceId ?? (landingWorkspace || (state.workspaces[0]?.id ?? "")), model: target?.provider === "ollama" ? (target as { model: string }).model : localModel });
+  const landing = state.workspaces.find((w) => w.id === landingWorkspace) ?? state.workspaces[0];
+  const chatLimits: PickerChat = {
+    staysLocal: route === "private" || (detail ? detail.staysLocal === true : landing?.private === true),
+    ...(detail?.appsBarred ? { appsBarred: detail.appsBarred } : {}),
+  };
+  const pickModel = async (next: ModelTarget) => {
+    if (!detail) return setNewTarget(next.provider === "auto" ? undefined : next);
     try {
-      await apiPut("/models/local", { localModel: next });
+      await apiPut(`/sessions/${detail.session.id}/target`, next);
       await refresh();
     } catch (error) {
       notify(error instanceof Error ? error.message : String(error), "error");
     }
   };
+  const modelPicker = (
+    <ModelPicker resources={resources} target={target} chat={chatLimits} onPick={(next) => void pickModel(next)} onOpen={loadResources}
+      localOnly={route === "private"} onLocalOnly={(on) => void changeRoute(on ? "private" : "auto")} />
+  );
 
   const noModelActions = isNoModelError(sendNotice) ? (
     <div className="fa-form-actions">
@@ -547,6 +524,16 @@ export function WorkPage({
   const localCommand = (content: string, workspaceId: string | undefined): boolean => {
     const word = content.trim().split(/\s+/)[0]!.toLowerCase();
     if (word === "/help") return true;
+    if (word === "/model") {
+      const chosen = chooseModel(content, resources, chatLimits);
+      if ("error" in chosen) setSendNotice(chosen.error);
+      else {
+        setText("");
+        setSendNotice(null);
+        void pickModel(chosen.target).then(() => notify(`${chosen.label} answers from your next message.`, "ok"));
+      }
+      return true;
+    }
     if (word === "/new") {
       setText("");
       if (workspaceId) void startNewSession(workspaceId);
@@ -581,6 +568,9 @@ export function WorkPage({
       notify("Full access needs the typed confirmation phrase for each tab.", "info");
       return;
     }
+    // A message asking for two or more results becomes a plan. If no plan can be made, it runs as one job.
+    const split = detail?.session.id === sessionId && shouldSplit({ plansEnabled, mode: sendMode, route, attachments: attachments.length, picked: Boolean(detail.session.target), text: content });
+    if (split && (await planTask(sessionId, content, true))) return;
     setSending(true);
     try {
       await apiPost(`/sessions/${sessionId}/messages`, {
@@ -618,7 +608,8 @@ export function WorkPage({
     }
   };
 
-  const planTask = async (sessionId: string, content: string) => {
+  /** True when a plan was made. `orRun` leaves a failure to the caller, which then sends the message as it is. */
+  const planTask = async (sessionId: string, content: string, orRun = false): Promise<boolean> => {
     setPlanning(true);
     try {
       const result = await requestPlan(content, sessionId, createPlan);
@@ -626,9 +617,12 @@ export function WorkPage({
         setPlanIdsBySession((prev) => ({ ...prev, [sessionId]: result.plan.id }));
         setText("");
         setSendNotice(null);
+      } else if (orRun) {
+        notify(`No plan could be made, so this runs as one job. ${result.error}`, "info");
       } else {
         setSendNotice(result.error);
       }
+      return result.ok;
     } finally {
       setPlanning(false);
     }
@@ -755,12 +749,26 @@ export function WorkPage({
   }, [detail]);
 
   const hiddenSideChats = sideChatIds();
-  const sessionsWithWorkspace = state.sessions
-    .filter((session) => !hiddenSideChats.has(session.id) || session.id === selectedSessionId)
-    .map((session) => ({
-      session,
-      workspace: state.workspaces.find((w) => w.id === session.workspaceId),
-    }));
+  // A folded chat opens by itself while one of its parts is the chat being read.
+  const sessionRows = groupSessions(
+    state.sessions.filter((session) => !hiddenSideChats.has(session.id) || session.id === selectedSessionId),
+    state.runs,
+    state.approvals,
+    state.questions,
+    stopped,
+  ).flatMap(({ session, parts, notice }) => {
+    const open = openGroups.has(session.id) || parts.some((part) => part.id === selectedSessionId);
+    return [
+      { session, parts: parts.length, notice, open, isPart: false },
+      ...(open ? parts.map((part) => ({ session: part, parts: 0, notice: "", open: false, isPart: true })) : []),
+    ];
+  });
+  const toggleGroup = (id: string) =>
+    setOpenGroups((seen) => {
+      const next = new Set(seen);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
 
   return (
     <div className={`fa-work ${layout.leftCollapsed ? "is-left-collapsed" : ""}`}>
@@ -780,7 +788,14 @@ export function WorkPage({
         </div>
         <div className="fa-workspace-list">
           {state.workspaces.map((ws) => (
-            <div className="fa-workspace-row" key={ws.id}>
+            <div
+              className="fa-workspace-row"
+              key={ws.id}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                setSettingsFor(ws.id);
+              }}
+            >
               <button
                 type="button"
                 className={`fa-workspace-item ${landingWorkspace === ws.id ? "is-active" : ""}`}
@@ -796,16 +811,32 @@ export function WorkPage({
                   {ws.private && <span className="fa-muted fa-small">Private</span>}
                 </span>
               </button>
-              <button type="button" className="fa-icon-button fa-session-edit" title="Remove from this list" aria-label={`Remove ${ws.name} from this list`} onClick={() => void removeWorkspace(ws)}>
-                <Icon name="x" size={14} />
+              <button type="button" className="fa-icon-button fa-session-edit" title="Project settings" aria-label={`Settings for ${ws.name}`} onClick={() => setSettingsFor(ws.id)}>
+                <Icon name="gear" size={14} />
               </button>
             </div>
           ))}
           {state.workspaces.length === 0 && <p className="fa-muted fa-small">No workspace yet. Add one to begin.</p>}
         </div>
+        {state.workspaces
+          .filter((ws) => ws.id === settingsFor)
+          .map((ws) => (
+            <ProjectSettings
+              key={ws.id}
+              project={ws}
+              notify={notify}
+              onClose={() => setSettingsFor("")}
+              onChanged={refresh}
+              onRemove={() => {
+                setSettingsFor("");
+                void removeWorkspace(ws);
+              }}
+            />
+          ))}
         {showAdd && (
           <div className="fa-add-form">
             <input placeholder="Folder path, e.g. ~/Documents" value={newPath} onChange={(e) => { setNewPath(e.target.value); setMissingFolder(null); }} aria-label="Workspace path" /> {/* placeholder-ok: visible input hint */}
+            <FolderPicker value={newPath} onPick={(path) => { setNewPath(path); setMissingFolder(null); }} />
             <input placeholder="Name (optional)" value={newName} onChange={(e) => setNewName(e.target.value)} aria-label="Workspace name" />
             <label className="fa-check-line">
               <input type="checkbox" checked={newPrivate} onChange={(e) => setNewPrivate(e.target.checked)} /> Private project
@@ -834,10 +865,16 @@ export function WorkPage({
           </button>
         </div>
         <div className="fa-session-list">
-          {sessionsWithWorkspace.map(({ session, workspace: ws }) => {
+          {sessionRows.map(({ session, parts, notice, open, isPart }) => {
+            const ws = state.workspaces.find((w) => w.id === session.workspaceId);
             const isActive = !stopped && state.runs.some((r) => r.sessionId === session.id && !["done", "failed", "cancelled"].includes(r.status));
             return (
-              <div key={session.id} className={`fa-session-item ${selectedSessionId === session.id ? "is-active" : ""}`}>
+              <div key={session.id} className={`fa-session-item ${selectedSessionId === session.id ? "is-active" : ""} ${isPart ? "is-part" : ""}`}>
+                {parts > 0 && (
+                  <button type="button" className="fa-session-fold" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} the ${parts} parts of ${session.title}`} title={`${open ? "Hide" : "Show"} ${parts} plan parts`} onClick={() => toggleGroup(session.id)}>
+                    {open ? "▾" : "▸"}
+                  </button>
+                )}
                 {renamingId === session.id ? (
                   <input
                     className="fa-session-rename"
@@ -873,6 +910,7 @@ export function WorkPage({
                         <span className="fa-muted fa-small">
                           {ws?.name ?? "Workspace"} · {timeAgo(session.updatedAt)}
                         </span>
+                        {notice && <span className="fa-small fa-part-notice">Parts: {notice}</span>}
                       </span>
                     </button>
                     <button type="button" className="fa-icon-button fa-session-edit" title="Rename session" aria-label={`Rename ${session.title}`} onClick={() => beginRename(session.id, session.title)}>
@@ -883,7 +921,7 @@ export function WorkPage({
               </div>
             );
           })}
-          {sessionsWithWorkspace.length === 0 && <p className="fa-muted fa-small">A session is one conversation with its own checkpoints, approvals and receipts.</p>}
+          {sessionRows.length === 0 && <p className="fa-muted fa-small">A session is one conversation with its own checkpoints, approvals and receipts.</p>}
         </div>
         {!state.server.sandbox.proven && (
           <div className="fa-sessions-foot">
@@ -905,6 +943,7 @@ export function WorkPage({
                 <Card title="Add a workspace" subtitle="Point Faraday at a folder on this machine.">
                   <div className="fa-add-form fa-add-form-inline">
                     <input placeholder="Folder path" value={newPath} onChange={(e) => { setNewPath(e.target.value); setMissingFolder(null); }} aria-label="Workspace path" /> {/* placeholder-ok: visible input hint */}
+                    <FolderPicker value={newPath} onPick={(path) => { setNewPath(path); setMissingFolder(null); }} />
                     <input placeholder="Name (optional)" value={newName} onChange={(e) => setNewName(e.target.value)} aria-label="Workspace name" />
                     <Button variant="primary" size="sm" onClick={() => void addWorkspace()}>
                       Add workspace
@@ -937,8 +976,13 @@ export function WorkPage({
                         setSending(true);
                         try {
                           const result = await sendFirstMessage({
-                            create: () => apiPost<{ id: string }>("/sessions", { workspaceId: wsId }),
-                            post: (sessionId) =>
+                            create: async () => {
+                              const made = await apiPost<{ id: string }>("/sessions", { workspaceId: wsId });
+                              if (newTarget) await apiPut(`/sessions/${made.id}/target`, newTarget);
+                              return made;
+                            },
+                            post: async (sessionId) =>
+                              (shouldSplit({ plansEnabled, mode, route, attachments: files.ids.length, picked: Boolean(newTarget), text }) && (await planTask(sessionId, text, true))) ||
                               apiPost(`/sessions/${sessionId}/messages`, {
                                 text,
                                 mode,
@@ -968,11 +1012,7 @@ export function WorkPage({
                     placeholder={`Ask in “${state.workspaces.find((w) => w.id === landingWorkspace)?.name ?? state.workspaces[0]?.name ?? "workspace"}” — try “Plan a week of dinners”`} // placeholder-ok: visible input hint
                     mode={mode}
                     setMode={setMode}
-                    route={route}
-                    setRoute={(next) => void changeRoute(next)}
-                    model={localModel}
-                    models={localModels}
-                    setModel={(next) => void changeModel(next)}
+                    modelPicker={modelPicker}
                     trustPill={trustPill}
                     busy={sending}
                     disabled={prefs.access === "full" && !fullPhrase}
@@ -992,7 +1032,7 @@ export function WorkPage({
           <div className="fa-session-view">
             <header className="fa-session-head">
               <div>
-                <p className="fa-eyebrow">{workspace?.name ?? "Workspace"} · {MODE_LABEL[mode]} · {ROUTE_LABEL[route]}</p>
+                <p className="fa-eyebrow">{workspace?.name ?? "Workspace"} · {MODE_LABEL[mode]} · {route === "private" ? "This computer only" : target ? whoAnswered(target as { provider: string; model: string }, resources) : "Auto"}</p>
                 <h1>{detail.session.title}</h1>
               </div>
               <div className="fa-session-head-right">
@@ -1013,7 +1053,7 @@ export function WorkPage({
 
             <div className="fa-session-columns">
               <div className="fa-timeline" ref={timelineRef}>
-                {!detail.events.some((e) => e.type !== "session.created") && (
+                {!detail.planId && !planIdsBySession[detail.session.id] && !detail.events.some((e) => e.type !== "session.created") && (
                   <EmptyState icon="work" title="Say what you need" text="Faraday will show its plan, each tool step, approvals, and the result." />
                 )}
                 {detail.events.map((event, index) => {
@@ -1045,7 +1085,7 @@ export function WorkPage({
                         <div className="fa-msg-meta">
                           <span className="fa-assistant-mark"><Icon name="spark" size={14} /></span>
                           <strong>Faraday</strong>
-                          <span>{str(event.data, "model")}</span>
+                          <span>{whoAnswered(event.data, resources)}</span>
                           <Badge tone="warn">streaming</Badge>
                         </div>
                         <div className="fa-assistant-bubble">
@@ -1123,7 +1163,7 @@ export function WorkPage({
                       const body = JSON.stringify({ id: str(event.data, "id"), prompt: str(event.data, "prompt"), state: "running", workflow: "", width: 0, height: 0, seconds: 0 });
                       return <PictureCard key={event.seq} title={str(event.data, "prompt")} body={body} sessionId={detail.session.id} />;
                     }
-                    if (kind === "fallback" || kind === "fence") {
+                    if (kind === "fallback" || kind === "fence" || kind === "moved" || kind === "tidy") {
                       return (
                         <div className={`fa-note ${kind === "fence" ? "fa-note-warn" : ""}`} key={event.seq}>
                           <Icon name={kind === "fence" ? "shield" : "alert"} size={14} />
@@ -1224,7 +1264,7 @@ export function WorkPage({
                         <div className="fa-msg-meta">
                           <span className="fa-assistant-mark"><Icon name="spark" size={14} /></span>
                           <strong>Faraday</strong>
-                          <span>{str(event.data, "model")}</span>
+                          <span>{whoAnswered(event.data, resources)}</span>
                           <span>{fmtTime(event.at)}</span>
                           <CopyButton text={str(event.data, "text")} label="Copy this reply" />
                         </div>
@@ -1294,7 +1334,7 @@ export function WorkPage({
                 {pendingApproval && !detail.events.some((e) => e.type === "approval.requested" && e.data.approvalId === pendingApproval.id) && (
                   <ApprovalCard approvalId={pendingApproval.id} state={state} refresh={refresh} notify={notify} />
                 )}
-                <SessionPlanCard sessionId={detail.session.id} planId={planIdsBySession[detail.session.id] ?? detail.planId} notify={notify} />
+                <SessionPlanCard sessionId={detail.session.id} planId={planIdsBySession[detail.session.id] ?? detail.planId} notify={notify} onOpenPanel={() => layout.openTab("plan")} />
                 {(detail.questions ?? [])
                   .filter((question) => question.status === "pending" && !detail.events.some((e) => e.type === "question.asked" && (e.data.question as { id?: string } | undefined)?.id === question.id))
                   .map((question) => (
@@ -1333,11 +1373,7 @@ export function WorkPage({
                 placeholder={detail.session.title === "New session" ? `Ask in “${state.workspaces.find((w) => w.id === detail.session.workspaceId)?.name ?? "this workspace"}”…` : `Reply in “${detail.session.title}”…`} // placeholder-ok: visible input hint
                 mode={mode}
                 setMode={setMode}
-                route={route}
-                setRoute={(next) => void changeRoute(next)}
-                model={localModel}
-                models={localModels}
-                setModel={(next) => void changeModel(next)}
+                modelPicker={modelPicker}
                 trustPill={trustPill}
                 busy={busy}
                 disabled={prefs.access === "full" && !fullPhrase}

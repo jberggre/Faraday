@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiGet, apiPost } from "../api.ts";
+import { SECRET_FIELD } from "../secretField.ts";
 import type { NotifyFn } from "../types.ts";
 import { Badge, Button, Card } from "../ui.tsx";
 
@@ -45,7 +46,7 @@ export function MailCard({ notify, onChanged }: { notify: NotifyFn; onChanged: (
   const field = (key: keyof typeof form, label: string, type: string, hint: string) => ( // placeholder-ok
     <label className="fa-field">
       <span>{label}</span>
-      <input type={type} value={form[key]} placeholder={hint} autoComplete="off" spellCheck={false} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />{/* placeholder-ok: an input hint */}
+      <input {...(type === "password" ? SECRET_FIELD : { type, autoComplete: "off", spellCheck: false, "data-1p-ignore": true, "data-lpignore": "true" })} value={form[key]} placeholder={hint} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />{/* placeholder-ok: an input hint */}
     </label>
   );
 

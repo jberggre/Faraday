@@ -48,3 +48,7 @@ export async function startOpenRouterSignIn(): Promise<{ url?: string }> {
 export async function testProvider(id: string): Promise<ProviderTestResult> {
   return apiPost<ProviderTestResult>(`/providers/${id}/test`);
 }
+
+export async function loadProviderModels(id: string): Promise<{ current: string; models: string[] }> {
+  return apiGet<{ current: string; models: string[] }>(`/providers/${id}/models`);
+}

@@ -25,6 +25,7 @@ import type { ConsoleRenderState, OverlayItem, OverlayState, TranscriptItem } fr
 import { detectColorDepth } from "./theme.ts";
 import type { ColorDepth } from "./theme.ts";
 import { createBackend, folderPath } from "./client.ts";
+import { chooseModel, pickerGroups, whoAnswered } from "../../../web/src/modelPickerModel.ts";
 import type { ConsoleBackend, SessionDetail } from "./client.ts";
 
 export interface ConsoleFlags {
@@ -41,6 +42,7 @@ const PALETTE_COMMANDS: OverlayItem[] = [
   { label: "/help", hint: "keys and commands" },
   { label: "/mode build|plan|review|ask|research", hint: "change mode" },
   { label: "/route auto|deep|fast|private", hint: "change model route" },
+  { label: "/model provider model", hint: "choose who answers" },
   { label: "/access ask|auto", hint: "change trust level" },
   { label: "/plan", hint: "show the current plan" },
   { label: "/build", hint: "build the latest plan artifact" },
@@ -424,7 +426,7 @@ export class Console {
       if (event.type === "turn.started" && typeof event.data.prompt === "string") {
         this.addItem({ role: "you", text: event.data.prompt });
       } else if (event.type === "assistant.message" && typeof event.data.text === "string") {
-        this.addItem({ role: "faraday", text: event.data.text });
+        this.addItem({ role: "faraday", text: event.data.text, name: whoAnswered(event.data) });
       } else if (event.type === "tool.requested") {
         const action = event.data.action as { summary?: string; preview?: { body?: string } } | undefined;
         this.addItem({
@@ -479,7 +481,7 @@ export class Console {
       this.mood = "speaking";
     } else if (event.type === "assistant.message") {
       const text = String(event.data.text ?? "");
-      if (text) this.addItem({ role: "faraday", text });
+      if (text) this.addItem({ role: "faraday", text, name: whoAnswered(event.data) });
       this.liveText = "";
       this.mood = "idle";
     } else if (event.type === "tool.requested") {
@@ -878,6 +880,9 @@ export class Console {
         } else this.message = `Route must be one of: ${ROUTES.join(", ")}.`;
         break;
       }
+      case "/model":
+        await this.chooseWhoAnswers(text);
+        break;
       case "/access": {
         const next = args[0] as AccessMode | undefined;
         if (next === "full") {
@@ -1092,6 +1097,35 @@ export class Console {
     this.overlay = { kind: "inspector", title: "Inspector", lines, footer: "Esc closes" };
   }
 
+  /** `/model` lists what can answer this chat; `/model provider model` picks one. */
+  private async chooseWhoAnswers(text: string): Promise<void> {
+    try {
+      const resources = await this.backend.resources();
+      const detail = await this.backend.sessionDetail(this.sessionId);
+      const limits = { staysLocal: this.route === "private" || detail.staysLocal === true, ...(detail.appsBarred ? { appsBarred: detail.appsBarred } : {}) };
+      if (text.trim().toLowerCase() === "/model") {
+        const lines = pickerGroups(resources, limits).flatMap((group) => [
+          group.title,
+          ...group.items.map((item) => `  ${item.target.provider === "auto" ? "/model auto" : `/model ${item.target.provider} ${(item.target as { model: string }).model}`}  ${item.note ? `(${item.note})` : ""}`),
+          "",
+        ]);
+        this.overlay = { kind: "settings", title: "Who answers this chat", lines, footer: "Esc closes" };
+        return;
+      }
+      const chosen = chooseModel(text, resources, limits);
+      if ("error" in chosen) {
+        this.message = chosen.error;
+        return;
+      }
+      await this.backend.setTarget(this.sessionId, chosen.target);
+      this.message = `${chosen.label} answers from your next message.`;
+    } catch (error) {
+      this.message = error instanceof Error ? error.message : String(error);
+    } finally {
+      this.dirty = true;
+    }
+  }
+
   private openPalette(): void {
     this.paletteAll = PALETTE_COMMANDS;
     this.paletteQuery = "";
@@ -1165,6 +1199,7 @@ export class Console {
       "Commands:",
       "  /mode build|plan|review|ask|research",
       "  /route auto|deep|fast|private",
+      "  /model   /model provider model   (who answers this chat)",
       "  /access ask|auto   (full needs the typed phrase)",
       "  /workspace <path>   /new   /sessions   /clear",
       "  /plan   /build   /skills   /missions   /loops",

@@ -1,6 +1,6 @@
 // The browser tools a model is given when the owner has switched the browser on.
 
-import type { Action } from "@faraday/protocol";
+import { NOBODY_ANSWERED, type Action } from "@faraday/protocol";
 import { markPersonal } from "../reachRun.ts";
 import type { ToolContext, ToolDefinition, ToolResult } from "../tools.ts";
 import { hostOf } from "./rules.ts";
@@ -146,11 +146,13 @@ export function createBrowserTools(browser: WebBrowser, dataDir: string): ToolDe
       action(args) {
         return action("web_hand_over", "external_send", "Take over the browser window", `Faraday asks you to take over its browser window.\nWhile you have it, the open site can send things, as in any browser.\n${text(args, "reason").slice(0, 400)}`, true);
       },
-      run(args, ctx) {
+      async run(args, ctx) {
         const reason = text(args, "reason").slice(0, 300);
         // The page is marked as the owner's own from here on, so an online model is turned away first.
-        if (!(ctx.reach?.current().local ?? false)) return Promise.resolve({ ok: false, output: LOCAL_ONLY });
-        return run(ctx, browser.currentUrl(ctx.sessionId), () => browser.handOver(ctx.sessionId, () => ctx.callbacks.askOwner(`Do this in Faraday's browser window, then choose Done: ${reason}`, ["Done"])));
+        if (!(ctx.reach?.current().local ?? false)) return { ok: false, output: LOCAL_ONLY };
+        let answer = "";
+        const result = await run(ctx, browser.currentUrl(ctx.sessionId), () => browser.handOver(ctx.sessionId, async () => { answer = await ctx.callbacks.askOwner(`Do this in Faraday's browser window, then choose Done: ${reason}`, ["Done"]); }));
+        return answer === NOBODY_ANSWERED ? { ok: false, output: NOBODY_ANSWERED } : result;
       },
     },
   ];

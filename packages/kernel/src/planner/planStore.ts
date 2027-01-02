@@ -1,9 +1,11 @@
 // Stores routed plans with the ledger database. A plan is kept as JSON; its state and approval
 // time are columns so they can be read without parsing. Nothing here reads the system clock.
 import type { DatabaseSync } from "node:sqlite";
-import type { RoutedPlan, RoutedStep, Units } from "@faraday/protocol";
+import type { RoleTarget, RoutedPlan, RoutedStep, Units } from "@faraday/protocol";
 import { migrateLedger } from "../ledger/schema.ts";
 import type { DispatchResult } from "./dispatchPlan.ts";
+import { withoutReview } from "./verify.ts";
+import { cardFor } from "./routePlan.ts";
 
 type PlanState = RoutedPlan["state"];
 
@@ -92,10 +94,14 @@ export class PlanStore {
     const plan = this.loadEditable(id);
     const steps = plan.steps.map((s): RoutedStep => {
       if (s.id !== stepId) return s;
+      const provider = change.provider ?? s.provider;
+      const model = change.model ?? s.model;
+      const { via: _card, ...own } = s;
       return {
-        ...s,
-        provider: change.provider ?? s.provider,
-        model: change.model ?? s.model,
+        ...own,
+        ...cardFor(s.kind, provider, model),
+        provider,
+        model,
         ...(change.reservedUnits !== undefined ? { reservedUnits: change.reservedUnits } : {}),
         reason: "chosen by owner",
       };
@@ -114,10 +120,63 @@ export class PlanStore {
     return next;
   }
 
+  /** A part read something of the owner's: it and every part that needs its result stay on this computer from now on. */
+  keepLocal(id: string, stepId: string, all = false): void {
+    const plan = this.load(id);
+    const held = new Set(all ? plan.steps.map((s) => s.id) : [stepId]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const s of plan.steps) {
+        if (!held.has(s.id) && s.dependsOn.some((dep) => held.has(dep))) grew = Boolean(held.add(s.id));
+      }
+    }
+    // Which parts these were is kept too, so a later try still knows what they wrote must stay here.
+    this.write({ ...plan, heldSteps: [...new Set([...(plan.heldSteps ?? []), ...held])], steps: plan.steps.map((s) => (held.has(s.id) ? { ...s, private: true } : s)) });
+  }
+
+  /** Files written by a part that read the owner's own files. No outside copy of the project gets them. */
+  holdFiles(id: string, files: string[]): void {
+    const plan = this.load(id);
+    this.write({ ...plan, heldFiles: [...new Set([...(plan.heldFiles ?? []), ...files])].sort() });
+  }
+
+  noteLeftOut(id: string, stepId: string, files: string[]): void {
+    const plan = this.load(id);
+    this.write({ ...plan, leftOut: { ...plan.leftOut, [stepId]: [...files].sort() } });
+  }
+
+  /** A check said a part is not finished: what it said reaches the next try. */
+  addFeedback(id: string, stepId: string, text: string, by: RoleTarget): void {
+    const plan = this.load(id);
+    this.write({ ...plan, feedback: { ...plan.feedback, [stepId]: [...(plan.feedback?.[stepId] ?? []), { text: text.slice(0, 1500), by }] } });
+  }
+
+  noteRan(id: string, stepId: string, target: RoleTarget): void {
+    const plan = this.load(id);
+    this.write({ ...plan, ran: { ...plan.ran, [stepId]: target } });
+  }
+
+  setAlone(id: string, alone: boolean): void {
+    this.write({ ...this.load(id), alone });
+  }
+
+  addStep(id: string, step: RoutedStep): void {
+    const plan = this.load(id);
+    this.write({ ...plan, steps: [...plan.steps, step] });
+  }
+
+  /** A part stopped after writing files. They add up over tries until it is done. */
+  notePartial(id: string, stepId: string, why: string, files: string[]): void {
+    const plan = this.load(id);
+    const all = [...new Set([...(plan.partial?.[stepId]?.files ?? []), ...files])];
+    this.write({ ...plan, partial: { ...plan.partial, [stepId]: { why: why.slice(0, 500), files: all } } });
+  }
+
   /** Records a finished part as it finishes, so a stop or a restart does not lose it. */
   markDone(id: string, stepId: string, output: string): void {
     const plan = this.load(id);
-    this.write({ ...plan, done: { ...plan.done, [stepId]: output.slice(0, 8000) } });
+    const { [stepId]: _finished, ...partial } = plan.partial ?? {};
+    this.write({ ...plan, ...(plan.partial ? { partial } : {}), done: { ...plan.done, [stepId]: output.slice(0, 8000) } });
   }
 
   /** A review said this part is not finished after all. */
@@ -144,11 +203,13 @@ export class PlanStore {
   removeStep(id: string, stepId: string): RoutedPlan {
     const plan = this.loadEditable(id);
     if (!plan.steps.some((s) => s.id === stepId)) throw new Error(`plan ${id} has no step ${stepId}`);
-    const dependent = plan.steps.find((s) => s.dependsOn.includes(stepId));
+    // A later part that waits for this review goes back to waiting for what it needed before.
+    const unwaited = withoutReview(plan, stepId);
+    const dependent = unwaited ? undefined : plan.steps.find((s) => s.dependsOn.includes(stepId));
     if (dependent !== undefined) {
       throw new Error(`step ${stepId} cannot be removed: step ${dependent.id} depends on it`);
     }
-    const next = { ...plan, steps: plan.steps.filter((s) => s.id !== stepId) };
+    const next = { ...plan, steps: unwaited ?? plan.steps.filter((s) => s.id !== stepId) };
     this.write(next);
     return next;
   }

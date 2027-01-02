@@ -67,7 +67,7 @@ function card(over: Pick<Suggestion, "topic" | "area" | "title" | "why" | "offer
 /** Text of a reminder draft. `readReminder` reads it back when the owner presses Use it. */
 function reminderDraft(reminder: Reminder): ReadyIdea["files"] {
   return [
-    { name: "README.md", body: `# Reminder\n\n${reminder.text}\n\nFaraday would remind you on ${longDay(reminder.at)} at 9:00. The date it is about is ${reminder.due}.\n\nUse it sets this reminder. You can undo it here, or delete it on the Automate page.\n` },
+    { name: "README.md", body: `# Reminder\n\n${reminder.text}\n\nFaraday would remind you on ${longDay(reminder.at)} at 9:00. The date it is about is ${reminder.due}.\n\nSet the reminder does it. You can undo it here, or delete it on the Automate page.\n` },
     { name: "reminder.json", body: `${JSON.stringify(reminder)}\n` },
   ];
 }
@@ -79,7 +79,7 @@ function reminderIdea(input: ReadyInput, key: string, subject: string, from: str
   const text = clip(`${subject} (${due})`, 300);
   if (at === null || input.reminders.includes(text)) return null;
   return {
-    card: card({ topic: `reminder:${key}:${due}`, area: "Dates", maker: "reminder", factKeys: [key], facts: [fact], title: clip(`Remind you: ${subject}`, 90), why: `${from} mentions ${due}, ${days} day(s) from now, and you have no reminder for it.`, offer: "A reminder two days before. Look at it, then press Use it." }, input.now.getTime(), 4.5 - days / 100),
+    card: card({ topic: `reminder:${key}:${due}`, area: "Dates", maker: "reminder", factKeys: [key], facts: [fact], title: clip(`Remind you: ${subject}`, 90), why: `${from} mentions ${due}, ${days} day(s) from now, and you have no reminder for it.`, offer: "A reminder two days before. Look at it, then press Set the reminder." }, input.now.getTime(), 4.5 - days / 100),
     files: reminderDraft({ text, at, due }),
   };
 }

@@ -171,7 +171,7 @@ function renderItem(item: TranscriptItem, width: number, depth: ColorDepth): str
     return out;
   }
   const isYou = item.role === "you";
-  const label = isYou ? "YOU" : "FARADAY";
+  const label = isYou ? "YOU" : item.name ? `FARADAY · ${item.name}` : "FARADAY";
   const colour = isYou ? PALETTE.accent : PALETTE.ember;
   out.push(paint(label, colour, depth, { bold: true }));
   for (const line of wrapPlain(item.text, Math.max(10, width - 2))) {

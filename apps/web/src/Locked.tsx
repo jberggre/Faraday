@@ -1,3 +1,4 @@
+import { SECRET_FIELD } from "./secretField.ts";
 import { useState } from "react";
 import { enterWith, type Browser } from "./letIn.ts";
 
@@ -37,12 +38,11 @@ export function Locked({ browser, onIn }: { browser: Browser; onIn: () => void }
           }}
         >
           <input
-            type="password"
+            {...SECRET_FIELD}
             value={typed}
             onChange={(event) => setTyped(event.target.value)}
             placeholder="Or paste a link, a code or a paired device's key" /* placeholder-ok: a real hint in an input box */
             aria-label="Link, code or device key"
-            autoComplete="off"
             size={44}
           />
           <button type="submit" disabled={!typed.trim()}>Let me in</button>

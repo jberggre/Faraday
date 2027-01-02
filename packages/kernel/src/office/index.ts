@@ -8,7 +8,7 @@ import { fromXml } from "../suggestions/documents.ts";
 import { OfficeError, partText, readZip } from "./zip.ts";
 import { makeDocx, patchDocx, readDocx } from "./docx.ts";
 import { describePatch, makeXlsx, patchXlsx, readXlsx } from "./xlsx.ts";
-import { pdfText, PDF_MAX_PAGES } from "./pdf.ts";
+import { pdfText, scanNote, PDF_MAX_PAGES } from "./pdf.ts";
 
 export { OfficeError };
 
@@ -50,13 +50,14 @@ export function officeLines(path: string): string[] {
   return fromXml(content).split("\n").map((l) => l.trim()).filter(Boolean);
 }
 
-export async function readOfficeLines(path: string): Promise<{ lines: string[]; note: string }> {
-  if (officeKind(path) !== "pdf") return { lines: officeLines(path), note: "" };
+export async function readOfficeLines(path: string, { ocr = false } = {}): Promise<{ lines: string[]; note: string; scanned: number }> {
+  if (officeKind(path) !== "pdf") return { lines: officeLines(path), note: "", scanned: 0 };
   const data = load(path, OFFICE_LIMITS.readBytes);
   const work = mkdtempSync(join(tmpdir(), "faraday-pdf-"));
   try {
-    const read = await pdfText(work, data);
-    return { lines: read.text.split("\n"), note: `${read.pages} page(s)${read.more ? `, only the first ${PDF_MAX_PAGES} were read` : ""}` };
+    const read = await pdfText(work, data, { ocr });
+    const note = [`${read.pages} page(s)${read.more ? `, only the first ${PDF_MAX_PAGES} were read` : ""}`, scanNote(read)].filter(Boolean).join("; ");
+    return { lines: read.text.split("\n"), note, scanned: read.scanned };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -114,4 +115,10 @@ export function patchPreview(path: string, oldString: string, newString: string)
 
 const MARK = "\u0001faraday-bytes\u0001";
 export const keepBytes = (data: Buffer): string => MARK + data.toString("base64");
-export const keptBytes = (path: string, saved: string | null): Buffer | null => (saved !== null && officeKind(path) && saved.startsWith(MARK) ? Buffer.from(saved.slice(MARK.length), "base64") : null);
+/** A file a command changed that is not text, kept whatever its name. */
+const RAW = "\u0001faraday-raw\u0001";
+export const keepRaw = (data: Buffer): string => RAW + data.toString("base64");
+export const keptBytes = (path: string, saved: string | null): Buffer | null => {
+  if (saved?.startsWith(RAW)) return Buffer.from(saved.slice(RAW.length), "base64");
+  return saved !== null && officeKind(path) && saved.startsWith(MARK) ? Buffer.from(saved.slice(MARK.length), "base64") : null;
+};

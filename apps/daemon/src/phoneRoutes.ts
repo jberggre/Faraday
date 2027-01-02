@@ -3,15 +3,21 @@
 // other route, so anything added to Faraday later is closed to phones until it is listed here.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { noModelMessage, RequestError } from "@faraday/kernel";
+import { chatLimits, listResources, noModelMessage, RequestError } from "@faraday/kernel";
+import { isAgentProvider } from "../../../packages/kernel/src/chatTarget.ts";
 import type { FaradayService } from "@faraday/kernel";
 import { isStepLimitError } from "../../../packages/kernel/src/stepLimit.ts";
+import { RULES_OPTIONS } from "../../../packages/kernel/src/projectRules.ts";
 import { clampText } from "@faraday/protocol";
 import type { Approval, DeviceRecord, FaradayEvent } from "@faraday/protocol";
 import { cleanPhoneHost, isRemoteRequest, phoneSettings, savePhoneSettings, tailscaleState, type ReadTailscale } from "./phoneAccess.ts";
 import { computerOnly } from "./phoneApproval.ts";
+import { isPrivateChat } from "./chatDelete.ts";
+import { readPicture, savePicture } from "./faradayPicture.ts";
+import { toolDetail } from "./phoneDetail.ts";
+import { phoneAnswer, phoneToday } from "./phoneToday.ts";
 import { hasSubscription, isPushEndpoint, pushKey, setSubscription } from "./phonePush.ts";
-import { changeCopies } from "./safetyCopy.ts";
+import { revokePhone, startedBy, stopPhoneWork } from "./phoneRevoke.ts";
 
 type Json = Record<string, unknown>;
 export interface PhoneReply {
@@ -40,23 +46,23 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
     for (const [res, id] of streams) if (deviceId === undefined || id === deviceId) res.end(() => res.req.socket.destroy());
   };
 
-  const startedBy = (deviceId: string): string[] => JSON.parse(service.store.getMeta(`phone_runs:${deviceId}`) ?? "[]") as string[];
-
   /** A device's key stops working at once: its open connection is closed and it gets no more notices. */
   const revoke = (deviceId: string): DeviceRecord[] => {
-    const devices = service.registry.revokeDevice(deviceId);
-    // What the phone started stops with it.
-    const started = startedBy(deviceId);
-    for (const run of activeRuns()) if (started.includes(run.id)) service.runControl.cancelRun(run.id);
-    // And a safety copy put back by hand does not let it in again.
-    changeCopies(service.dataDir, (store) => {
-      const held = JSON.parse(store.getMeta("devices") ?? "[]") as DeviceRecord[];
-      if (held.some((item) => item.id === deviceId)) store.setMeta("devices", JSON.stringify(held.map((item) => (item.id === deviceId ? { ...item, revoked: true } : item))));
-    });
-    setSubscription(service, deviceId, null);
+    const devices = revokePhone(service, deviceId);
     drop(deviceId);
     return devices;
   };
+
+  // A removal made from the command line cannot reach the programs this one is running, and a program can be
+  // just starting as its job is stopped. Both are caught here.
+  const sweep = setInterval(() => {
+    try {
+      for (const item of service.registry.listDevices()) if (item.revoked) service.stopRunBackgrounds(new Set(startedBy(service, item.id)));
+    } catch {
+      // The database was busy or is closing. The next turn tries again.
+    }
+  }, 2000);
+  sweep.unref();
 
   async function owner(method: string, path: string, body: Json, port: number): Promise<PhoneReply | null> {
     const state = async (): Promise<PhoneReply> => {
@@ -77,6 +83,8 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
       if (!body.enabled) {
         pairing = null;
         drop();
+        // What phones started does not go on without them.
+        for (const item of service.registry.listDevices()) stopPhoneWork(service, item.id);
       }
       return state();
     }
@@ -141,7 +149,22 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
     return "Thinking";
   };
 
+  const runView = (run: ReturnType<typeof activeRuns>[number]) => {
+    const events = service.store.listEvents(run.sessionId).filter((e) => e.runId === run.id && e.type !== "note");
+    const tool = events.findLast((e) => e.type === "tool.started");
+    return {
+      id: run.id,
+      sessionId: run.sessionId,
+      prompt: clampText(run.prompt, 300),
+      startedAt: run.startedAt,
+      step: doing(events.at(-1)),
+      ...(tool ? { detail: toolDetail(tool, isPrivateChat(service, run.sessionId)) } : {}),
+      ...chatTitle(run.sessionId),
+    };
+  };
+
   const overview = (deviceId: string): Json => ({
+    picture: readPicture(service),
     device: { id: deviceId, name: device(deviceId)?.name ?? "", notices: hasSubscription(service, deviceId) },
     stopped: service.autonomyState().stopped,
     approvals: service.store.listApprovals("pending", 50).filter((a) => a.expiresAt * 1000 > now()).map(approvalView),
@@ -149,14 +172,7 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
       .listQuestions(50)
       .filter((question) => question.status === "pending")
       .map((q) => ({ id: q.id, question: q.question, options: q.options ?? [], ...chatTitle(q.sessionId) })),
-    running: activeRuns().map((run) => ({
-      id: run.id,
-      sessionId: run.sessionId,
-      prompt: clampText(run.prompt, 300),
-      startedAt: run.startedAt,
-      step: doing(service.store.listEvents(run.sessionId).filter((e) => e.runId === run.id && e.type !== "note").at(-1)),
-      ...chatTitle(run.sessionId),
-    })),
+    running: activeRuns().map(runView),
     chats: service.store.listSessions(30).map((s) => ({ id: s.id, title: s.title, project: service.store.getWorkspace(s.workspaceId)?.name ?? "", updatedAt: s.updatedAt })),
     projects: service.store.listWorkspaces().map((w) => ({ id: w.id, name: w.name })),
   });
@@ -167,14 +183,14 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
     const messages = service.store.listEvents(sessionId).flatMap((event) => {
       const say = (who: string, value: unknown) => (text(value) ? [{ seq: event.seq, who, text: clampText(text(value), 20_000), at: event.at }] : []);
       if (event.type === "turn.started") return say("you", event.data.prompt);
-      if (event.type === "assistant.message") return say("faraday", event.data.text);
+      if (event.type === "assistant.message") return say("faraday", event.data.text).map((message) => ({ ...message, model: event.data.model, provider: event.data.provider, kind: event.data.kind }));
       if (event.type === "turn.failed") return say("problem", event.data.error);
       return [];
     });
-    return ok({ id: session.id, title: session.title, messages: messages.slice(-60), running: activeRuns().find((r) => r.sessionId === sessionId)?.id ?? null });
+    return ok({ id: session.id, title: session.title, target: session.target, ...chatLimits(service, session.id), messages: messages.slice(-60), running: activeRuns().find((r) => r.sessionId === sessionId)?.id ?? null });
   };
 
-  async function send(sessionId: string, message: string, deviceId: string): Promise<PhoneReply> {
+  async function send(sessionId: string, message: string, deviceId: string, gone: () => boolean): Promise<PhoneReply> {
     const session = service.store.getSession(sessionId);
     if (!session) return no(404, "That chat is gone.");
     if (!message) return no(400, "Type a request first.");
@@ -183,7 +199,10 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
     // As on the computer: with no model chosen, say so instead of answering with the demo one.
     const route = service.runDefaults({}).route;
     const inPrivate = route === "private" || service.store.getWorkspace(session.workspaceId)?.private === true;
-    if (!service.setup.benchRunning() && service.gateway.isUnaskedDemo(await service.gateway.resolve(route, inPrivate), false)) return no(409, noModelMessage(service.config.config.models, inPrivate));
+    // A chat with its own pick says itself when that pick can't answer.
+    if (!session.target && !service.setup.benchRunning() && service.gateway.isUnaskedDemo(await service.gateway.resolve(route, inPrivate), false)) return no(409, noModelMessage(service.config.config.models, inPrivate));
+    // The phone may have been removed or shut out while the model was looked up.
+    if (gone()) return no(401, "This phone is no longer let in.");
     // A phone chooses the words and nothing else. Every change and command waits for a yes, whatever the computer's
     // settings are, and the model is the one the owner chose there. A "for this chat" or "for this project" yes given
     // at the computer was not given to the phone, so it does not count here either.
@@ -191,22 +210,39 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
     const before = service.store.listSessionRuns(sessionId).at(-1);
     const mode = message.toLowerCase() === "continue" && isStepLimitError(before?.error) ? before?.mode : undefined;
     const handle = service.runControl.startTurn(sessionId, { text: message, ...(mode ? { mode } : {}), access: "ask" }, { noGrants: true });
-    service.store.setMeta(`phone_runs:${deviceId}`, JSON.stringify([...startedBy(deviceId), handle.runId].slice(-50)));
+    service.store.setMeta(`phone_runs:${deviceId}`, JSON.stringify([...startedBy(service, deviceId), handle.runId].slice(-1000)));
     return { status: 202, body: { ok: true, ...handle } };
   }
 
   /** Everything a paired device may do. `parts` is the path after `/api/phone`. */
-  async function deviceRoute(method: string, parts: string[], body: Json, deviceId: string): Promise<PhoneReply> {
+  async function deviceRoute(method: string, parts: string[], body: Json, deviceId: string, gone: () => boolean): Promise<PhoneReply> {
     const [what, id, act] = parts;
+    // No route is longer than this; a longer path must not pass for a shorter one.
+    if (parts.length > 3) return no(403, "Only your computer can do that.");
     const route = `${method} ${what ?? ""}${id ? "/:id" : ""}${act ? `/${act}` : ""}`;
     if (route === "GET me") return ok({ role: "device", id: deviceId, name: device(deviceId)?.name ?? "" });
     if (route === "GET state") return ok(overview(deviceId));
     if (route === "GET chats/:id") return chat(id);
+    if (route === "GET today") return ok(phoneToday(service));
+    if (route === "POST suggestions/:id/later") return phoneAnswer(service, id, "later");
+    if (route === "POST suggestions/:id/discard") return phoneAnswer(service, id, "discard");
+    if (route === "PUT picture") {
+      const refused = savePicture(service, body);
+      return refused ? no(400, refused) : ok();
+    }
+    if (route === "GET models") return { status: 200, body: await listResources(service, new Date().toISOString()) };
+    if (route === "PUT chats/:id/target") {
+      if (!service.sessions.getSession(id)) return no(404, "That chat is gone.");
+      // An agent app is started at the computer, so a phone can't set a chat to one.
+      if (isAgentProvider(text(body.provider))) return no(403, "Choose an agent app on your computer.");
+      service.sessions.setTarget(id, body);
+      return ok();
+    }
     if (route === "POST chats") {
       const session = service.sessions.createSession(text(body.workspaceId));
       return ok({ id: session.id });
     }
-    if (route === "POST chats/:id/messages") return send(id, text(body.text), deviceId);
+    if (route === "POST chats/:id/messages") return send(id, text(body.text), deviceId, gone);
     if (route === "POST approvals/:id") {
       const decision = body.decision;
       // Never "for this session" or "for project": a lasting permission is given at the computer.
@@ -221,11 +257,15 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
       return ok({ approved });
     }
     if (route === "POST questions/:id/answer") {
-      service.runControl.answerQuestion(id, text(body.answer).slice(0, 4000));
+      // Cut as it will be saved, then compared, so that padding cannot slip a yes past the check.
+      const answer = text(body.answer).slice(0, 4000).trim();
+      // A lasting yes or no to a project's notes file changes every later job, so it is said at the computer.
+      if (answer === RULES_OPTIONS[0] || answer === RULES_OPTIONS[2]) return no(403, "Choose whether to use a project's notes file at your computer.");
+      service.runControl.answerQuestion(id, answer);
       return ok();
     }
     if (route === "POST runs/:id/stop") {
-      service.runControl.cancelRun(id);
+      await service.runControl.stopRun(id);
       return ok();
     }
     // A phone can stop everything. Starting again is done at the computer.
@@ -284,11 +324,11 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
     const wasOn = phoneSettings(service).enabled;
     const body = read ? {} : await readBody(req);
     // The key was checked when the request began. A sender can hold the rest back, so it is checked again here.
-    const shut = wasOn && !phoneSettings(service).enabled && isRemoteRequest(req);
-    if (shut || !device(deviceId)) return reply(res, 401, { ok: false, error: "This phone is no longer let in." });
+    const gone = (): boolean => (wasOn && !phoneSettings(service).enabled && isRemoteRequest(req)) || !device(deviceId);
+    if (gone()) return reply(res, 401, { ok: false, error: "This phone is no longer let in." });
     let out: PhoneReply;
     try {
-      out = await deviceRoute(method, parts.slice(2), body, deviceId);
+      out = await deviceRoute(method, parts.slice(2), body, deviceId, gone);
     } catch (error) {
       out = no(error instanceof RequestError ? error.status : 400, error instanceof Error ? error.message : String(error));
     }
@@ -300,6 +340,9 @@ export function createPhoneDesk(service: FaradayService, options: { read?: ReadT
     pair,
     revoke,
     serve,
-    closeAll: () => drop(),
+    closeAll: () => {
+      clearInterval(sweep);
+      drop();
+    },
   };
 }

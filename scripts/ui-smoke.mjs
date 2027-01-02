@@ -226,7 +226,6 @@ async function main() {
     // 5. Automate: create a job
     await nav("Automate");
     await page.getByRole("heading", { name: "Automate", exact: true }).waitFor({ timeout: 10_000 });
-    await page.getByRole("heading", { name: "Missions and loops" }).waitFor({ timeout: 10_000 });
     await page.getByRole("button", { name: /New job/i }).first().click();
     await page.getByPlaceholder("Nightly review").fill("Smoke job");
     await page.getByPlaceholder("Review the repo for risks and write a short report. Do not edit files.").fill("Plan a small change in this project.");

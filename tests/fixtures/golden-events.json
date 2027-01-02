@@ -774,7 +774,7 @@
           "data": {
             "kind": "subagent",
             "role": "explore",
-            "agent": "Front Desk",
+            "agent": "Assistant",
             "steps": 2,
             "prompt": "List the project files.",
             "text": "The project has a calc module and a package file."
@@ -1262,6 +1262,14 @@
           "data": {
             "kind": "model",
             "tokens": "N"
+          }
+        },
+        {
+          "type": "note",
+          "data": {
+            "kind": "trim",
+            "text": "Trimmed 1 old tool outputs to keep the context small.",
+            "trimCount": 1
           }
         },
         {

@@ -53,3 +53,8 @@ scripts/update/update.mjs:private-term
 scripts/update/folder.mjs:private-term
 package-lock.json:private-term
 packages/kernel/src/mail/ics.ts:private-term
+tests/plan-local-build.test.ts:assigned-secret
+tests/resources.test.ts:openai-style-key
+tests/fleet-editor.test.ts:assigned-secret
+tests/helpers/heldProject.ts:assigned-secret
+tests/limit-wording.test.ts:private-term

@@ -4,7 +4,7 @@
 
 import { spawn } from "node:child_process";
 import { access, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
-import { constants } from "node:fs";
+import { constants, existsSync, lstatSync, readlinkSync } from "node:fs";
 import { homedir, tmpdir, platform, release, arch } from "node:os";
 import { join, resolve } from "node:path";
 import { confinedPrefix, isConfined } from "./confine.ts";
@@ -43,7 +43,7 @@ export interface CommandInput {
   sandboxed?: boolean;
   network?: Network;
   env?: Record<string, string>;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, errors?: boolean) => void;
   /** What the command can see. Left out: the project only. */
   reach?: CommandReach;
 }
@@ -66,6 +66,9 @@ export interface ExecSandboxSpec {
   /** Build the view from nothing instead of from the whole disk, with no network but the way out in egress.ts.
    *  Used for online coding helpers. It does not run at all where the sandbox does not work. */
   closed?: { dataDir: string; egressSocket?: string };
+  /** Build the view from nothing: the system's programs, libraries and fonts, and workspaceDir. No network.
+   *  Used to render designs a model wrote. Nothing else in this spec applies. */
+  systemOnly?: boolean;
 }
 
 export interface ExecInput {
@@ -76,7 +79,7 @@ export interface ExecInput {
   env?: NodeJS.ProcessEnv;
   sandbox?: ExecSandboxSpec;
   signal?: AbortSignal;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, errors?: boolean) => void;
 }
 
 export interface ExecResult {
@@ -112,7 +115,7 @@ function keepEnd(limit: number): { add: (text: string) => void; text: () => stri
 function runProcess(
   file: string,
   args: string[],
-  options: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; onOutput?: (s: string) => void; signal?: AbortSignal },
+  options: { cwd?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; onOutput?: (s: string, errors?: boolean) => void; signal?: AbortSignal },
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   if (options.signal?.aborted) {
     return Promise.resolve({ exitCode: null, stdout: "", stderr: "", timedOut: false });
@@ -151,15 +154,16 @@ function runProcess(
       killChild();
     }, options.timeoutMs ?? 30_000);
     options.signal?.addEventListener("abort", onAbort, { once: true });
-    child.stdout.on("data", (buf: Buffer) => {
-      const text = buf.toString("utf8");
+    // Decoded as a stream, so a letter split between two reads stays whole.
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (text: string) => {
       stdout.add(text);
       options.onOutput?.(text);
     });
-    child.stderr.on("data", (buf: Buffer) => {
-      const text = buf.toString("utf8");
+    child.stderr.on("data", (text: string) => {
       stderr.add(text);
-      options.onOutput?.(text);
+      options.onOutput?.(text, true);
     });
     child.on("error", (error) => {
       cleanup();
@@ -385,7 +389,22 @@ export function cachedSandboxProbe(): SandboxProbe | null {
   return cachedProbe;
 }
 
+function systemOnlyArgs(workspaceDir: string): string[] {
+  const out = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-net", "--new-session"];
+  // Merged systems keep /bin and /lib as links into /usr.
+  for (const folder of ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"]) {
+    if (!existsSync(folder)) continue;
+    if (lstatSync(folder).isSymbolicLink()) out.push("--symlink", readlinkSync(folder), folder);
+    else out.push("--ro-bind", folder, folder);
+  }
+  // From /etc only what finds fonts and libraries; it also holds accounts and passwords.
+  for (const path of ["/etc/fonts", "/etc/ld.so.cache", "/etc/alternatives", "/var/cache/fontconfig"]) out.push("--ro-bind-try", path, path);
+  out.push("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", workspaceDir, workspaceDir, "--chdir", workspaceDir);
+  return out;
+}
+
 export function helperSandboxArgs(file: string, args: string[], sandbox: ExecSandboxSpec): string[] {
+  if (sandbox.systemOnly) return [...systemOnlyArgs(sandbox.workspaceDir), "--", file, ...args];
   // Shut in: the view starts empty, so nothing of the owner's exists inside but the copy and what is bound below.
   const closed = sandbox.closed;
   const out = closed

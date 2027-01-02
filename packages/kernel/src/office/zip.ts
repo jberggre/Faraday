@@ -22,14 +22,14 @@ export interface ZipEntry {
 
 const DAMAGED = "The file is damaged and could not be read.";
 
-export function readZip(data: Buffer): ZipEntry[] {
+export function readZip(data: Buffer, limits = ZIP_LIMITS): ZipEntry[] {
   // An old-style or password-locked Office file.
   if (data.length >= 4 && data.readUInt32BE(0) === 0xd0cf11e0) throw new OfficeError("The file is locked with a password, or is in the old .doc/.xls format. Faraday reads .docx and .xlsx without a password.");
   const end = data.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   if (data.length < 22 || end < 0 || end + 22 > data.length) throw new OfficeError(DAMAGED);
   const count = data.readUInt16LE(end + 10);
   let at = data.readUInt32LE(end + 16);
-  if (count === 0xffff || at === 0xffffffff || count > ZIP_LIMITS.entries) throw new OfficeError("The file holds too many parts to be opened.");
+  if (count === 0xffff || at === 0xffffffff || count > limits.entries) throw new OfficeError("The file holds too many parts to be opened.");
   const entries: ZipEntry[] = [];
   const names = new Set<string>();
   let total = 0;
@@ -46,7 +46,7 @@ export function readZip(data: Buffer): ZipEntry[] {
     if (names.has(name)) throw new OfficeError(DAMAGED);
     names.add(name);
     total += size;
-    if (size > ZIP_LIMITS.partBytes || total > ZIP_LIMITS.totalBytes) throw new OfficeError("The file is far bigger unpacked than Faraday will open.");
+    if (size > limits.partBytes || total > limits.totalBytes) throw new OfficeError("The file is far bigger unpacked than Faraday will open.");
     if (local + 30 > data.length || data.readUInt32LE(local) !== 0x04034b50) throw new OfficeError(DAMAGED);
     const from = local + 30 + data.readUInt16LE(local + 26) + data.readUInt16LE(local + 28);
     if (from + packedSize > data.length) throw new OfficeError(DAMAGED);

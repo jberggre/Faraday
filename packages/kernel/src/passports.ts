@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import type { HelperInfo, Passport } from "@faraday/protocol";
 import type { Store } from "./store.ts";
 import { HELPER_ADAPTERS, getHelperAdapter } from "./helperRegistry.ts";
+import { isShutIn } from "./orchestrator.ts";
 
 export function environmentLabel(): string {
   return `${platform()}-${release()}-${arch()}`;
@@ -253,6 +254,8 @@ export function detectHelpers(passports: PassportStore, fresh = false): HelperIn
       blockedReason,
       reviewGuard: adapter?.reviewGuard,
       canDelegate: proven,
+      // A passed test is not enough: only a helper that can be shut in is ever started.
+      ...(isShutIn(candidate.id) ? {} : { cannotRun: "it can't be walled off from your other files yet, so Faraday does not run it." }),
       reviewProof,
       status: blockedReason ? "unavailable" : binary ? (proven ? "available" : "experimental") : "unavailable",
       note: candidate.note,

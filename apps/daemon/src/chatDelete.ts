@@ -6,6 +6,7 @@ import { removeAttachment, sessionAttachments } from "../../../packages/kernel/s
 import { pictureDirFor } from "../../../packages/kernel/src/pictureComfy.ts";
 import { isPictureId } from "../../../packages/kernel/src/pictureRender.ts";
 import { isPersonalChat } from "../../../packages/kernel/src/reachRun.ts";
+import { finishJob } from "../../../packages/kernel/src/workFolder.ts";
 import { forgetInCopies } from "./safetyCopy.ts";
 
 export function isPrivateChat(service: FaradayService, sessionId: string): boolean {
@@ -37,6 +38,12 @@ export function deletePrivateChat(service: FaradayService, sessionId: string, re
     if (isPictureId(id)) for (const end of ["png", "json"]) rmSync(join(dir, `${id}.${end}`), { force: true });
   }
   for (const file of sessionAttachments(service.dataDir, sessionId)) removeAttachment(service.dataDir, file.id);
+  // The chat is given up, so its scratch files go too.
+  try {
+    finishJob(service.dataDir, sessionId);
+  } catch {
+    // Do not leave the session half-deleted if tidying fails.
+  }
   service.store.deleteSession(sessionId);
   forgetInCopies(service.dataDir, sessionId);
   const scrubbed = service.store.scrub();

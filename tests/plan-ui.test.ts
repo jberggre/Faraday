@@ -96,7 +96,7 @@ test("WorkPage wires Plan task button to createPlan only when plans are enabled 
   assert.match(workPage, /requestPlan\(content,\s*sessionId,\s*createPlan\)/);
   assert.match(workPage, /onPlan=\{plansEnabled \? \(\) => void planTask\(detail\.session\.id, text\) : undefined\}/);
   assert.match(workPage, /Plan task/);
-  assert.match(workPage, /<SessionPlanCard\s+sessionId=\{detail\.session\.id\}\s+planId=\{planIdsBySession\[detail\.session\.id\]\s*\?\?\s*detail\.planId\}\s+notify=\{notify\}\s*\/>/);
+  assert.match(workPage, /<SessionPlanCard\s+sessionId=\{detail\.session\.id\}\s+planId=\{planIdsBySession\[detail\.session\.id\]\s*\?\?\s*detail\.planId\}\s+notify=\{notify\}\s+onOpenPanel=\{\(\) => layout\.openTab\("plan"\)\}\s*\/>/);
 });
 
 test("planApi exports probePlansEnabled using GET /plans/__probe__ and caches once per tab", () => {

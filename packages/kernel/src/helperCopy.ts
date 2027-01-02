@@ -14,6 +14,8 @@ import { isProtectedWrite } from "./policy.ts";
 export const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", ".faraday", "dist"]);
 
 const MAX_FENCE_BYTES = 512 * 1024;
+/** Files that hold records or documents: a helper gets one only when the owner ticks it. */
+const DATA_FILE = /\.(sqlite3?|db|csv|xlsx|docx|pdf)(-wal|-shm|-journal)?$/i;
 
 function fileHasFencedContent(path: string, name: string, size: number, keywords: string[], unclearToo: boolean): boolean {
   if (size <= 0) return false;
@@ -45,16 +47,19 @@ export interface HelperCopy {
   redacted: string[];
   /** Files that were not copied because they are, or seem to hold, a secret or private content. */
   leftOut: string[];
+  /** Files left out because a plan part that read the owner's own files wrote them. Their names are not for outside. */
+  heldBack: string[];
 }
 
 // fenceContent: helper copies also run the content checks (when checks are on); lane copies never did.
 // redact: false keeps the staging copy verbatim; the helper run that sends it still redacts its own copy.
-export function copyWorkspaceFiltered(source: string, policy: FencePolicy, options: { fenceContent: boolean; redact?: boolean; send?: ReadonlySet<string> }): HelperCopy {
+export function copyWorkspaceFiltered(source: string, policy: FencePolicy, options: { fenceContent: boolean; redact?: boolean; send?: ReadonlySet<string>; data?: ReadonlySet<string>; keepOut?: ReadonlySet<string> }): HelperCopy {
   const dest = mkdtempSync(join(tmpdir(), "faraday-helper-copy-"));
   // Only a data folder inside what is copied: a copy taken from within one is left whole.
   const keptFromCopy = dataDirs().map((data) => join(source, relative(realpathSync(source), data))).filter((data) => data.startsWith(join(source, "/")));
   const realSource = realpathSync(source);
   const leftOut: string[] = [];
+  const heldBack: string[] = [];
   const leave = (rel: string): false => (leftOut.push(rel), false);
   cpSync(source, dest, {
     recursive: true,
@@ -64,6 +69,8 @@ export function copyWorkspaceFiltered(source: string, policy: FencePolicy, optio
       if (keptFromCopy.some((data) => src === data)) return false;
       const rel = relative(source, src).replaceAll("\\", "/");
       if (!rel || rel === ".") return true;
+      // Ahead of every other rule, so nothing the owner ticks or is asked about lets one through.
+      if (options.keepOut?.has(rel)) return (heldBack.push(rel), false);
       if (isProtectedWrite(rel) || isFloorSecretName(rel) || isSignInPath(join(realSource, rel))) return leave(rel);
       if (policy.checks && isFencePrivatePath(rel)) return leave(rel);
       let stat;
@@ -74,12 +81,14 @@ export function copyWorkspaceFiltered(source: string, policy: FencePolicy, optio
       }
       if (stat.isSymbolicLink()) return false;
       if (!stat.isFile()) return true;
+      // Lane copies stay on this computer; the helper run that sends one makes its own copy, with this rule.
+      if (options.fenceContent && DATA_FILE.test(rel) && !options.data?.has(rel)) return leave(rel);
       if (policy.checks && options.fenceContent && fileHasFencedContent(src, rel, stat.size, policy.keywords, !options.send?.has(rel))) return leave(rel);
       return true;
     },
   });
   const redacted = policy.checks || options.redact === false ? [] : redactTree(dest);
-  return { dest, redacted, leftOut };
+  return { dest, redacted, leftOut, heldBack };
 }
 
 /** Files a copy would leave out only because a password may be written loosely in them, with the lines that say so. */
@@ -108,4 +117,24 @@ export function unclearLines(source: string, policy: FencePolicy): { path: strin
   };
   if (policy.checks) walk(source);
   return found;
+}
+
+/** The data files a helper's copy leaves out unless ticked. Those that never go at all are not listed. */
+export function dataFiles(source: string, policy: FencePolicy): string[] {
+  const found: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      const rel = relative(source, full).replaceAll("\\", "/");
+      if (SKIP_DIRS.has(entry.name) || found.length >= 200 || isProtectedWrite(rel) || isFloorSecretName(rel) || (policy.checks && isFencePrivatePath(rel))) continue;
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && DATA_FILE.test(rel)) found.push(rel);
+    }
+  };
+  try {
+    walk(source);
+  } catch {
+    // What cannot be read is not copied either.
+  }
+  return found.sort();
 }

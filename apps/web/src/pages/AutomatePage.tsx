@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { AccessMode, BootstrapState, JobSchedule, RunMode } from "@faraday/protocol";
 import { RUN_MODES } from "@faraday/protocol";
 import { apiDelete, apiGet, apiPatch, apiPost } from "../api.ts";
 import type { NotifyFn } from "../types.ts";
-import { Badge, Button, Card, EmptyState, Icon, SectionHeader, Toggle, fmtDateTime, fmtSchedule, statusLabel, timeAgo } from "../ui.tsx";
+import { Badge, Button, Card, EmptyState, Icon, SectionHeader, fmtDateTime } from "../ui.tsx";
 import { Watches } from "./Watches.tsx";
+import { JobBoard } from "../JobBoard.tsx";
+import { GoalsCard } from "../GoalsCard.tsx";
 import { RunnersPanel } from "../HarnessPanels.tsx";
 
 type ScheduleKind = "every" | "hourly" | "daily";
@@ -26,8 +28,9 @@ export function AutomatePage({
   notify: NotifyFn;
   openSession: (id: string) => void;
 }) {
-  const jobs = state.jobs.filter((job) => job.kind !== "watch");
-  const [goals, setGoals] = useState<{ path: string; exists: boolean; text: string } | null>(null);
+  const [tab, setTab] = useState<"jobs" | "goals" | "outbox">("jobs");
+  const [newKind, setNewKind] = useState<"task" | "mission" | "watch">("task");
+  const [goal, setGoal] = useState("");
   const [showJobForm, setShowJobForm] = useState(false);
   const [jobTitle, setJobTitle] = useState("");
   const [jobPrompt, setJobPrompt] = useState("");
@@ -41,15 +44,14 @@ export function AutomatePage({
   const [draftSubject, setDraftSubject] = useState("");
   const [draftBody, setDraftBody] = useState("");
   const [showDraftForm, setShowDraftForm] = useState(false);
-  const [runningJob, setRunningJob] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
 
-  const loadGoals = () => {
-    apiGet<{ path: string; exists: boolean; text: string }>("/goals")
-      .then(setGoals)
-      .catch((error) => notify(error instanceof Error ? error.message : String(error), "error"));
+  const planJob = (objective: string) => {
+    setGoal(objective);
+    setNewKind("mission");
+    setShowJobForm(true);
+    setTab("jobs");
   };
-  useEffect(loadGoals, [notify]);
 
   const createJob = async () => {
     if (!jobTitle.trim() || !jobPrompt.trim()) return;
@@ -74,30 +76,6 @@ export function AutomatePage({
       notify("Job created.", "ok");
     } catch (error) {
       notify(error instanceof Error ? error.message : String(error), "error");
-    }
-  };
-
-  const jobAction = async (id: string, action: "toggle" | "run" | "delete", enabled?: boolean) => {
-    try {
-      if (action === "toggle") {
-        await apiPatch(`/jobs/${id}`, { enabled });
-        await refresh();
-      } else if (action === "run") {
-        setRunningJob(id);
-        const handle = await apiPost<{ runId: string; sessionId: string }>(`/jobs/${id}/run`);
-        notify("Job started. Opening the session.", "ok");
-        openSession(handle.sessionId);
-        await refresh();
-      } else {
-        if (!window.confirm("Delete this job? Its chats stay.")) return;
-        await apiDelete(`/jobs/${id}`);
-        await refresh();
-        notify("Job deleted.", "ok");
-      }
-    } catch (error) {
-      notify(error instanceof Error ? error.message : String(error), "error");
-    } finally {
-      setRunningJob(null);
     }
   };
 
@@ -132,50 +110,48 @@ export function AutomatePage({
   return (
     <div className="fa-page">
       <SectionHeader
-        eyebrow="Scheduled work and sends you approve"
         title="Automate"
-        text="Jobs run while you are away and never approve sensitive actions on their own. Mail drafts stay on this computer; sending email is not available yet."
+        text="Everything Faraday does without you watching. Jobs never approve sensitive actions on their own."
         actions={
-          <Button variant="primary" size="sm" onClick={() => setShowJobForm((s) => !s)}>
-            <Icon name="plus" size={14} /> New job
-          </Button>
+          <>
+            <Button variant={state.autonomy.stopped ? "primary" : "ghost"} size="sm" onClick={() => void toggleStop()} disabled={stopping}>
+              {state.autonomy.stopped ? "Resume all jobs" : "Stop all jobs"}
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => { setTab("jobs"); setGoal(""); setShowJobForm((s) => tab !== "jobs" || !s); }}>
+              <Icon name="plus" size={14} /> New job
+            </Button>
+          </>
         }
       />
-
-      <div className="fa-guardrail-strip">
-        <div className={`fa-guardrail ${state.server.sandbox.proven ? "is-ok" : "is-warn"}`}>
-          <Icon name="shield" size={16} />
-          <div>
-            <strong>Rules for jobs that run alone</strong>
-            <span>Jobs that run alone use the safe sandbox, cannot approve sensitive actions, and stop at the spending limit.</span>
-          </div>
-        </div>
-        <div className={`fa-guardrail ${state.autonomy.stopped ? "is-warn" : "is-ok"}`}>
-          <Icon name={state.autonomy.stopped ? "alert" : "shield"} size={16} />
-          <div>
-            <strong>STOP switch {state.autonomy.stopped ? "on — autonomous jobs paused" : "off — autonomous jobs allowed"}</strong>
-            <span>
-              File: <code className="fa-inline-code">{state.autonomy.stopFile}</code>. Manual "Run now" still works; scheduled starts wait.
-            </span>
-            <div style={{ marginTop: 8 }}>
-              <Button variant={state.autonomy.stopped ? "primary" : "subtle"} size="sm" onClick={() => void toggleStop()} disabled={stopping}>
-                {stopping ? "Saving…" : state.autonomy.stopped ? "Resume autonomous jobs" : "Stop all jobs"}
-              </Button>
-            </div>
-          </div>
-        </div>
-        <div className="fa-guardrail">
-          <Icon name="mail" size={16} />
-          <div>
-            <strong>Outbox</strong>
-            <span>{state.outbox.filter((d) => d.status === "draft").length} draft(s) waiting. Faraday never sends them: open one in your mail program or copy it.</span>
-          </div>
-        </div>
+      <p className="fa-muted fa-small">
+        Jobs that run alone use the safe sandbox and stop at the spending limit. "Stop all jobs" is the file <code className="fa-inline-code">{state.autonomy.stopFile}</code>.
+        {!state.server.sandbox.proven && " The safe sandbox has not been proven on this computer."}
+      </p>
+      {state.autonomy.stopped && (
+        <p className="fa-needs" role="status">
+          All jobs are stopped. Nothing starts on its own until you press Resume. "Run now" still works.
+        </p>
+      )}
+      <div className="fa-tabs" role="tablist">
+        {([["jobs", "Jobs"], ["goals", "Goals"], ["outbox", `Outbox (${state.outbox.filter((d) => d.status === "draft").length})`]] as const).map(([id, label]) => (
+          <button key={id} type="button" role="tab" aria-selected={tab === id} className={tab === id ? "is-active" : ""} onClick={() => setTab(id)}>
+            {label}
+          </button>
+        ))}
       </div>
 
-      <RunnersPanel state={state} refresh={refresh} notify={notify} openSession={openSession} />
-
-      {showJobForm && (
+      {tab === "jobs" && (
+        <>
+          {showJobForm && (
+            <div className="fa-chip-row" role="group" aria-label="Kind of job">
+              {([["task", "Scheduled task"], ["mission", "Mission or loop"], ["watch", "Watch"]] as const).map(([id, label]) => (
+                <Button key={id} variant={newKind === id ? "subtle" : "ghost"} size="sm" onClick={() => setNewKind(id)}>
+                  {label}
+                </Button>
+              ))}
+            </div>
+          )}
+      {showJobForm && newKind === "task" && (
         <Card title="New job" subtitle="A job starts a fresh session in a workspace. Full access is never allowed for jobs.">
           <div className="fa-form-grid">
             <label className="fa-field">
@@ -242,93 +218,16 @@ export function AutomatePage({
         </Card>
       )}
 
-      <Card title="Jobs" subtitle="Enable, run now, or delete. Each run leaves a session and a record of what it did.">
-        {jobs.length === 0 ? (
-          <EmptyState
-            icon="automate"
-            title="No jobs yet"
-            text="Create a job for recurring reviews, briefs or reports. Jobs can read and write inside the sandbox but cannot send, spend or delete."
-            action={<Button variant="primary" size="sm" onClick={() => setShowJobForm(true)}>New job</Button>}
-          />
-        ) : (
-          <div className="fa-stack-sm">
-            {jobs.map((job) => {
-              const workspace = state.workspaces.find((w) => w.id === job.workspaceId);
-              const isRunning = runningJob === job.id;
-              return (
-                <article className={`fa-job-card ${job.enabled ? "" : "is-paused"}`} key={job.id}>
-                  <div className="fa-job-head">
-                    <div>
-                      <strong>{job.title}</strong>
-                      <span className="fa-muted fa-small"> · {job.kind === "reminder" ? "reminder" : workspace?.name ?? "no workspace"} · {fmtSchedule(job.schedule)}</span>
-                    </div>
-                    <Toggle checked={job.enabled} label={`Enable ${job.title}`} onChange={(next) => void jobAction(job.id, "toggle", next)} />
-                  </div>
-                  <p className="fa-job-prompt">{job.prompt}</p>
-                  <div className="fa-chip-row">
-                    {job.kind !== "reminder" && (
-                      <>
-                        <Badge tone="neutral">{job.mode}</Badge>
-                        <Badge tone={job.access === "auto" ? "warn" : "neutral"}>{job.access}</Badge>
-                        <Badge tone="info">route {job.route}</Badge>
-                      </>
-                    )}
-                    {job.lastStatus && <Badge tone={job.lastStatus === "done" ? "ok" : job.lastStatus === "failed" ? "bad" : "warn"}>last: {statusLabel(job.lastStatus)}</Badge>}
-                    <span className="fa-muted fa-small">
-                      {job.nextRunAt ? `next ${fmtDateTime(job.nextRunAt)}` : "not scheduled"}
-                      {job.lastRunAt ? ` · last ${timeAgo(job.lastRunAt)}` : ""}
-                    </span>
-                  </div>
-                  <div className="fa-chip-row">
-                    {job.kind !== "reminder" && (
-                      <Button variant="subtle" size="sm" onClick={() => void jobAction(job.id, "run")} disabled={isRunning}>
-                        <Icon name="play" size={14} /> {isRunning ? "Starting…" : "Run now"}
-                      </Button>
-                    )}
-                    {job.lastSessionId && (
-                      <Button variant="ghost" size="sm" onClick={() => openSession(job.lastSessionId as string)}>
-                        Open last session
-                      </Button>
-                    )}
-                    <Button variant="ghost" size="sm" onClick={() => void jobAction(job.id, "delete")}>
-                      <Icon name="trash" size={14} /> Delete
-                    </Button>
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </Card>
 
-      <Watches state={state} refresh={refresh} notify={notify} openSession={openSession} />
+          {showJobForm && newKind === "mission" && <RunnersPanel key={goal} initialObjective={goal} state={state} refresh={refresh} notify={notify} openSession={openSession} />}
+          {showJobForm && newKind === "watch" && <Watches state={state} refresh={refresh} notify={notify} />}
+          <JobBoard state={state} refresh={refresh} notify={notify} openSession={openSession} />
+        </>
+      )}
 
-      <div className="fa-two-col">
-        <Card
-          title="Goals"
-          subtitle="Your file. Faraday reads it and never writes it."
-          actions={
-            <Button variant="ghost" size="sm" onClick={loadGoals}>
-              <Icon name="refresh" size={14} /> Reload
-            </Button>
-          }
-        >
-          {!goals ? (
-            <p className="fa-muted">Loading goals…</p>
-          ) : goals.exists ? (
-            <>
-              <code className="fa-inline-code">{goals.path}</code>
-              <pre className="fa-preview fa-goals-text">{goals.text}</pre>
-            </>
-          ) : (
-            <EmptyState
-              icon="book"
-              title="No goals file yet"
-              text={`Create ${goals.path} yourself. One goal per line helps the brief stay grounded in what you actually want.`}
-            />
-          )}
-        </Card>
+      {tab === "goals" && <GoalsCard notify={notify} planJob={planJob} />}
 
+      {tab === "outbox" && (
         <Card
           title="Outbox"
           subtitle="Mail drafts written by Faraday and kept on this computer. Faraday never sends them."
@@ -404,8 +303,7 @@ export function AutomatePage({
             </div>
           )}
         </Card>
-      </div>
-
+      )}
     </div>
   );
 }

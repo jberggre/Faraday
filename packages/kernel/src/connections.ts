@@ -11,7 +11,8 @@ import { ModelGateway, OllamaAdapter, listOllamaModels, probeOllamaModel, provid
 import { thinkingFor } from "./thinking.ts";
 import { PassportStore, detectHelpers, environmentLabel, evidenceHash } from "./passports.ts";
 import { defaultPacks } from "./catalog.ts";
-import { getHelperAdapter } from "./helperRegistry.ts";
+import { COPILOT_TOKEN_ID, getHelperAdapter } from "./helperRegistry.ts";
+import { registerSecrets } from "./secretScrub.ts";
 import { proveHelper } from "./orchestrator.ts";
 import { HelperLinker, type LinkCheck } from "./connect/link.ts";
 import { computerLinkHost } from "./connect/linkHost.ts";
@@ -162,6 +163,13 @@ export function connectionInstallPlan(ctx: ConnectionsContext, id: string, platf
   return result.plan;
 }
 
+/** Local models James's Faraday never offers as a choice. Files stay on disk. To undo, empty this list. */
+export const HIDDEN_LOCAL_MODEL_PREFIXES: string[] = ["deepseek"];
+export function isHiddenLocalModel(name: string): boolean {
+  const lower = name.toLowerCase();
+  return HIDDEN_LOCAL_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 export async function listLocalModels(ctx: ConnectionsContext): Promise<{
   ollamaUrl: string;
   configured: string;
@@ -176,7 +184,8 @@ export async function listLocalModels(ctx: ConnectionsContext): Promise<{
   const fastModels = await listFastModels(models.fastEngine.url);
   try {
     const listed = await listOllamaModels(models.ollamaUrl);
-    return { ollamaUrl: models.ollamaUrl, configured: models.localModel, options, models: listed, fastModels };
+    const shown = listed.filter((model) => !isHiddenLocalModel(model.name));
+    return { ollamaUrl: models.ollamaUrl, configured: models.localModel, options, models: shown, fastModels };
   } catch (error) {
     return {
       ollamaUrl: models.ollamaUrl,
@@ -313,6 +322,27 @@ function createLinker(ctx: ConnectionsContext): HelperLinker {
   }));
 }
 
+export function copilotTokenSaved(ctx: ConnectionsContext): { saved: boolean } {
+  return { saved: new SecretStore(ctx.dataDir).has(COPILOT_TOKEN_ID) };
+}
+
+/** Saves or, with null, removes the owner's GitHub token for Copilot. The old check result no longer counts. */
+export function setCopilotToken(ctx: ConnectionsContext, value: string | null): { saved: boolean } {
+  const store = new SecretStore(ctx.dataDir);
+  if (value === null) store.delete(COPILOT_TOKEN_ID);
+  else {
+    const token = value.trim();
+    // The reason never repeats what was pasted.
+    if (!/^github_pat_[A-Za-z0-9_]+$/.test(token)) throw new RequestError(400, "Use a fine-grained token (starts with github_pat_). Classic tokens (ghp_) are not accepted.");
+    store.set(COPILOT_TOKEN_ID, token);
+    registerSecrets([token]);
+  }
+  if (ctx.passports.get("helper", "copilot")) ctx.passports.lapse("helper", "copilot", "The GitHub token changed. Run the test again.");
+  ctx.store.deleteConnectionCheck("copilot");
+  ctx.helperCache = null;
+  return copilotTokenSaved(ctx);
+}
+
 export function listPacks(ctx: ConnectionsContext): PackRecord[] {
   const toggles = readJson<Record<string, boolean>>(ctx, "pack_toggles", {});
   const proven = new Map(
@@ -346,6 +376,12 @@ export function togglePack(ctx: ConnectionsContext, id: string, enabled: boolean
 export function createConnectionsApi(ctx: ConnectionsContext) {
   return {
     linker: createLinker(ctx),
+    copilotTokenSaved: bindCtx(ctx, copilotTokenSaved),
+    setCopilotToken: (value: string | null) => {
+      const result = setCopilotToken(ctx, value);
+      ctx.audit("helper.token", value === null ? "Removed the GitHub token for Copilot" : "Saved a GitHub token for Copilot", {});
+      return result;
+    },
     refreshPassports: bindCtx(ctx, refreshPassports),
     listHelpers: bindCtx(ctx, listHelpers),
     connections: bindCtx(ctx, connections),

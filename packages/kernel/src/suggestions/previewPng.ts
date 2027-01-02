@@ -9,8 +9,8 @@ const WIDTH = 1000;
 const HEIGHT = 750;
 const SCALE = 2; // Drawn at twice the size, then averaged down for smooth edges.
 const BACKGROUND: Vec = [246, 244, 240];
-const TURN = (-28 * Math.PI) / 180;
-const TILT = (52 * Math.PI) / 180;
+let TURN = (-28 * Math.PI) / 180;
+let TILT = (52 * Math.PI) / 180;
 const LIGHT: Vec = normalize([-0.35, 0.55, 0.76]);
 
 function normalize(v: Vec): Vec {
@@ -61,7 +61,10 @@ function encodePng(rgb: Buffer, width: number, height: number): Buffer {
 }
 
 /** Returns PNG bytes, or null when there is nothing to draw. */
-export function drawPreview(parts: PreviewPart[]): Buffer | null {
+export function drawPreview(parts: PreviewPart[], top = false): Buffer | null {
+  // Straight down for the checker, which reads a picture on a flat face better that way.
+  TURN = top ? 0 : (-28 * Math.PI) / 180;
+  TILT = top ? Math.PI / 2 : (52 * Math.PI) / 180;
   const shapes = parts.map((part) => ({ tris: triangles(part.stl), rgb: [1, 3, 5].map((i) => parseInt(part.hex.slice(i, i + 2), 16)) as Vec }));
   let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity];
   for (const { tris } of shapes) for (const tri of tris) for (const [x, y] of tri) {

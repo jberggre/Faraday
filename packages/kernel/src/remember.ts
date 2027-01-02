@@ -7,7 +7,7 @@ import { clampText, nowUnix } from "@faraday/protocol";
 import type { ToolContext, ToolDefinition } from "./tools.ts";
 
 /** Tools whose result outlives the chat. */
-export const KEEPS_AFTER_CHAT: ReadonlySet<string> = new Set(["memory_add", "remind", "schedule_task", "watch"]);
+export const KEEPS_AFTER_CHAT: ReadonlySet<string> = new Set(["memory_add", "remind", "schedule_task", "watch", "mission"]);
 
 // Characters that show nothing or move the cursor: controls, direction marks and "tag" letters, which a model can
 // still read. The two joiners stay, because some languages and emoji need them.

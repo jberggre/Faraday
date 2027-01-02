@@ -21,7 +21,7 @@ export function SidebarRail({ layout }: { layout: PanelLayout }) {
 type OpenMenu = null | "add" | "overflow" | "options";
 
 // Right-side utility panel. Tabs open from the "+" menu and close with their own button; the header
-// scrolls and overflows into "...", and the left edge resizes the width. Environment and the
+// scrolls and overflows into "...", and the left edge resizes the width. Folders and the
 // instructions and memory dock sit below the tabs.
 export function UtilityPanel({ ctx, layout }: { ctx: PanelContext; layout: PanelLayout }) {
   const [menu, setMenu] = useState<OpenMenu>(null);

@@ -1,8 +1,12 @@
-const MS_PER_UNIT: Record<string, number> = { h: 3_600_000, m: 60_000, s: 1_000 };
+const MS_PER_UNIT: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
+
+const DURATION = String.raw`(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])`;
 
 // "try again in 2h", "resets in 45 minutes"
-const RELATIVE_PATTERN =
-  /\b(?:try again|resets?|available|come back)\s+(?:again\s+)?in\s+(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/i;
+const RELATIVE_PATTERN = new RegExp(
+  String.raw`\b(?:try again|resets?|available|come back)\s+(?:again\s+)?in\s+` + DURATION, "i");
+// The further parts of a compound duration: "3h 12m", "1 day, 2 hours and 5 minutes".
+const FURTHER_PART = new RegExp(String.raw`^\s*(?:,\s*)?(?:and\s+)?` + DURATION, "i");
 
 // "resets 3pm (Europe/London)", "resets at 15:00 Europe/London", "resets 3pm" (zone from param)
 const ZONED_PATTERN =
@@ -13,8 +17,13 @@ function relativeReset(text: string, now: string): string | undefined {
   if (!m) return undefined;
   const base = Date.parse(now);
   if (Number.isNaN(base)) return undefined;
-  const unit = MS_PER_UNIT[m[2][0].toLowerCase()];
-  return new Date(base + Number(m[1]) * unit).toISOString();
+  let total = 0;
+  let rest = text.slice((m.index ?? 0) + m[0].length);
+  for (let part: RegExpMatchArray | null = m; part; part = rest.match(FURTHER_PART)) {
+    if (part !== m) rest = rest.slice(part[0].length);
+    total += Number(part[1]) * MS_PER_UNIT[part[2][0].toLowerCase()];
+  }
+  return new Date(base + total).toISOString();
 }
 
 /** Offset of `tz` from UTC at the instant, in ms (positive east of Greenwich). */

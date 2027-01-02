@@ -12,7 +12,7 @@ interface WorkspaceInfo {
   isGit: boolean;
 }
 
-// Environment: where Faraday runs, which folders and branches are active, and the summary rows.
+// Folders: the folders and branches in use, and the summary rows.
 export function EnvironmentSection({ ctx }: { ctx: PanelContext }) {
   const { state, navigate, detail } = ctx;
   const [infos, setInfos] = useState<Record<string, WorkspaceInfo>>({});
@@ -40,15 +40,8 @@ export function EnvironmentSection({ ctx }: { ctx: PanelContext }) {
 
   return (
     <details className="fa-panel-section" open>
-      <summary>Environment</summary>
+      <summary>Folders</summary>
       <div className="fa-panel-stack">
-        <div className="fa-panel-row">
-          <span>Environment</span>
-          <span className="fa-panel-row-end">
-            <Badge tone="neutral">Local</Badge>
-          </span>
-        </div>
-        <div className="fa-panel-block-label">Folders and branches</div>
         <ul className="fa-panel-list">
           {state.workspaces.map((ws) => {
             const info = infos[ws.id];

@@ -107,7 +107,7 @@ export function PictureCard({ title, body, sessionId }: { title: string; body: s
               Stop
             </Button>
           )}
-          {picture.state !== "running" && (
+          {picture.state !== "running" && !picture.fixed && (
             <>
               <Button size="sm" onClick={() => void make()}>
                 Make another

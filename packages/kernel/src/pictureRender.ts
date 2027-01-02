@@ -19,6 +19,7 @@ import {
   removeTempCopy,
   type ApiWorkflow,
   type ComfyClient,
+  type HistoryEntry,
   type PictureSettings,
 } from "./pictureComfy.ts";
 import { createComfyClient, pictureDirFor, readPictureSettings } from "./pictureComfy.ts";
@@ -106,6 +107,71 @@ function failed(base: Omit<PictureRecord, "state">, error: string): PictureRecor
   return { ...base, state: "failed", error };
 }
 
+export interface ComfyJobOptions {
+  comfy: ComfyClient;
+  canAim: boolean;
+  signal: AbortSignal;
+  deadline: number;
+  limitMinutes: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  pollMs?: number;
+  lostAfter?: number;
+  onQueued?: (promptId: string) => void;
+  onStage?: (stage: string) => void;
+}
+
+/** Queues one job and waits for it. Stops or cancels only that job. `stopped` holds a note when it had to be left running. */
+export async function runComfyJob(workflow: ApiWorkflow, clientId: string, options: ComfyJobOptions): Promise<{ done: HistoryEntry } | { stopped: string } | { error: string; outOfMemory?: boolean }> {
+  const { comfy, signal } = options;
+  const now = options.now ?? Date.now;
+  const promptId = await comfy.submit(workflow, clientId);
+  options.onQueued?.(promptId);
+  let unseen = 0;
+
+  /** Cancels our own job only. Returns a note when it has to be left running. */
+  const cancelOwn = async (): Promise<string> => {
+    // Off the waiting line first, so it cannot start after the look below. Both calls name only our own job.
+    await comfy.deleteQueued(promptId);
+    const queue = await comfy.queue().catch(() => null);
+    if (!queue) return "ComfyUI did not answer, so the job may still finish there.";
+    if (!queue.queue_running.some((entry) => entry[1] === promptId)) return "";
+    if (!options.canAim) return "This ComfyUI cannot stop one job without risking another program's, so this one will finish in ComfyUI. Version 0.3.57 or later can.";
+    await comfy.interrupt(promptId);
+    return "";
+  };
+
+  for (;;) {
+    if (signal.aborted) return { stopped: await cancelOwn() };
+    if (now() > options.deadline) {
+      const left = await cancelOwn();
+      return { error: `Stopped at the ${options.limitMinutes}-minute limit.${left ? ` ${left}` : ""}` };
+    }
+
+    const done = await comfy.history(promptId).catch(() => null);
+    if (done) {
+      if (done.status?.status_str !== "error") return { done };
+      // Only the kind of error is read: its text is a long dump.
+      const outOfMemory = (done.status.messages ?? []).some((message) => Array.isArray(message) && message[0] === "execution_error" && String((message[1] as { exception_type?: unknown } | undefined)?.exception_type).endsWith("OutOfMemoryError"));
+      return { error: "ComfyUI reported an error while rendering. See the ComfyUI window.", outOfMemory };
+    }
+
+    const queue = await comfy.queue().catch(() => null);
+    if (queue && queue.queue_running.some((entry) => entry[1] === promptId)) {
+      options.onStage?.("rendering");
+      unseen = 0;
+    } else if (queue && queue.queue_pending.some((entry) => entry[1] === promptId)) {
+      const ahead = queue.queue_pending.findIndex((entry) => entry[1] === promptId);
+      options.onStage?.(ahead === 0 ? "next in ComfyUI's queue" : `waiting for ${ahead} other job${ahead === 1 ? "" : "s"} in ComfyUI's queue`);
+      unseen = 0;
+    } else {
+      unseen += 1;
+      if (unseen >= (options.lostAfter ?? 8)) return { error: "ComfyUI lost the job. Try again." };
+    }
+    await (options.sleep ?? wait)(options.pollMs ?? 1000);
+  }
+}
+
 /** Never throws: every outcome, including a failure, comes back as a record the chat can show. */
 export async function makePicture(input: { prompt: string; workflow?: string }, deps: RenderDeps): Promise<PictureRecord> {
   const now = deps.now ?? Date.now;
@@ -171,71 +237,37 @@ export async function makePicture(input: { prompt: string; workflow?: string }, 
     await deps.letGo?.(controller.signal).catch(() => undefined);
     if (controller.signal.aborted) return stopped();
 
-    const promptId = await deps.comfy.submit(workflow, `faraday-${base.id}`);
-    submitted = promptId;
-    running.promptId = promptId;
-    running.stage = "waiting for its turn in ComfyUI";
-    deps.onStart?.({ id: base.id, prompt });
-    const limitMs = deps.settings.timeLimitMinutes * 60_000;
-    let unseen = 0;
-
-    /** Cancels our own job only. Returns a note when it has to be left running. */
-    const cancelOwn = async (): Promise<string> => {
-      // Off the waiting line first, so it cannot start after the look below. Both calls name only our own job.
-      await deps.comfy.deleteQueued(promptId);
-      const queue = await deps.comfy.queue().catch(() => null);
-      if (!queue) return "ComfyUI did not answer, so the job may still finish there.";
-      if (!queue.queue_running.some((entry) => entry[1] === promptId)) return "";
-      if (!canAim) return "This ComfyUI cannot stop one job without risking another program's, so this one will finish in ComfyUI. Version 0.3.57 or later can.";
-      await deps.comfy.interrupt(promptId);
-      return "";
-    };
-
-    for (;;) {
-      if (controller.signal.aborted) {
-        const left = await cancelOwn();
-        return { ...stopped(), ...(left ? { error: `Stopped waiting. ${left}` } : {}) };
-      }
-      if (now() - started > limitMs) {
-        const left = await cancelOwn();
-        return failed({ ...base, seconds: elapsed() }, `Stopped at the ${deps.settings.timeLimitMinutes}-minute limit.${left ? ` ${left}` : ""}`);
-      }
-
-      const done = await deps.comfy.history(promptId).catch(() => null);
-      if (done) {
-        if (done.status?.status_str === "error") return failed({ ...base, seconds: elapsed() }, "ComfyUI reported an error while rendering. See the ComfyUI window.");
-        const image = Object.values(done.outputs ?? {}).flatMap((out) => out.images ?? [])[0];
-        if (!image) return failed({ ...base, seconds: elapsed() }, "ComfyUI finished without a picture.");
-        const bytes = await deps.comfy.view(image.filename, image.subfolder, image.type);
-        if (bytes.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
-          return failed({ ...base, seconds: elapsed() }, "ComfyUI returned a file that is not a PNG.");
-        }
-        mkdirSync(deps.pictureDir, { recursive: true });
-        const file = `${base.id}.png`;
-        writeFileSync(join(deps.pictureDir, file), bytes);
-        writeFileSync(join(deps.pictureDir, `${base.id}.json`), `${JSON.stringify({ prompt, workflow: workflowName, createdAt: new Date(now()).toISOString() }, null, 2)}\n`);
-        let note: string | undefined;
-        if (deps.privateChat) {
-          const temp = image.type === "temp" ? await deps.comfy.tempDir().catch(() => null) : null;
-          if (!temp || !removeTempCopy(temp, image.subfolder, image.filename, bytes)) note = "ComfyUI still holds its own temporary copy until it restarts.";
-        }
-        return { ...base, ...(note ? { note } : {}), state: "done", file, seconds: elapsed(), width: sizeOf(workflow).width, height: sizeOf(workflow).height };
-      }
-
-      const queue = await deps.comfy.queue().catch(() => null);
-      if (queue && queue.queue_running.some((entry) => entry[1] === promptId)) {
-        running.stage = "rendering";
-        unseen = 0;
-      } else if (queue && queue.queue_pending.some((entry) => entry[1] === promptId)) {
-        const ahead = queue.queue_pending.findIndex((entry) => entry[1] === promptId);
-        running.stage = ahead === 0 ? "next in ComfyUI's queue" : `waiting for ${ahead} other job${ahead === 1 ? "" : "s"} in ComfyUI's queue`;
-        unseen = 0;
-      } else {
-        unseen += 1;
-        if (unseen >= lostAfter) return failed({ ...base, seconds: elapsed() }, "ComfyUI lost the job. Try again.");
-      }
-      await (deps.sleep ?? sleep)(pollMs);
+    const job = await runComfyJob(workflow, `faraday-${base.id}`, {
+      comfy: deps.comfy, canAim, signal: controller.signal, now, sleep, pollMs, lostAfter,
+      deadline: started + deps.settings.timeLimitMinutes * 60_000,
+      limitMinutes: deps.settings.timeLimitMinutes,
+      onQueued: (promptId) => {
+        submitted = promptId;
+        running!.promptId = promptId;
+        running!.stage = "waiting for its turn in ComfyUI";
+        deps.onStart?.({ id: base.id, prompt });
+      },
+      onStage: (stage) => { running!.stage = stage; },
+    });
+    if ("stopped" in job) return { ...stopped(), ...(job.stopped ? { error: `Stopped waiting. ${job.stopped}` } : {}) };
+    if ("error" in job) return failed({ ...base, seconds: elapsed() }, job.error);
+    const done = job.done;
+    const image = Object.values(done.outputs ?? {}).flatMap((out) => out.images ?? [])[0];
+    if (!image) return failed({ ...base, seconds: elapsed() }, "ComfyUI finished without a picture.");
+    const bytes = await deps.comfy.view(image.filename, image.subfolder, image.type);
+    if (bytes.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a") {
+      return failed({ ...base, seconds: elapsed() }, "ComfyUI returned a file that is not a PNG.");
     }
+    mkdirSync(deps.pictureDir, { recursive: true });
+    const file = `${base.id}.png`;
+    writeFileSync(join(deps.pictureDir, file), bytes);
+    writeFileSync(join(deps.pictureDir, `${base.id}.json`), `${JSON.stringify({ prompt, workflow: workflowName, createdAt: new Date(now()).toISOString() }, null, 2)}\n`);
+    let note: string | undefined;
+    if (deps.privateChat) {
+      const temp = image.type === "temp" ? await deps.comfy.tempDir().catch(() => null) : null;
+      if (!temp || !removeTempCopy(temp, image.subfolder, image.filename, bytes)) note = "ComfyUI still holds its own temporary copy until it restarts.";
+    }
+    return { ...base, ...(note ? { note } : {}), state: "done", file, seconds: elapsed(), width: sizeOf(workflow).width, height: sizeOf(workflow).height };
   } catch (error) {
     return failed({ ...base, seconds: elapsed() }, plainError(error));
   } finally {

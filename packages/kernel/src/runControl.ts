@@ -2,12 +2,14 @@
 // Reached through service.runControl. The shared waiter Maps stay on the
 // class and are read through the context at the moment of use.
 
-import { keepBytes, keptBytes } from "./office/index.ts";
+import { ownerAlive } from "./runOwner.ts";
+import { keptBytes } from "./office/index.ts";
 import { attachmentsFor, bindAttachments } from "./attachments.ts";
 import { isPersonalChat } from "./reachRun.ts";
-import { existsSync, rmSync, readFileSync } from "node:fs";
-import type { Action, Approval, ApprovalDecision, OwnerQuestion, PolicyVerdict, RunRecord, RunRequest } from "@faraday/protocol";
-import { FULL_ACCESS_PHRASE, SHELL_TOOLS, newId, nowUnix, resolveRunDefaults } from "@faraday/protocol";
+import { existsSync, mkdirSync, rmSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import type { Action, Approval, ApprovalDecision, OwnerQuestion, PickedTarget, PolicyVerdict, RunRecord, RunRequest } from "@faraday/protocol";
+import { FULL_ACCESS_PHRASE, NOBODY_ANSWERED, SHELL_TOOLS, newId, nowUnix, resolveRunDefaults } from "@faraday/protocol";
 import type { ConfigStore } from "./config.ts";
 import { approvalExpiry } from "./policy.ts";
 import { DEFAULT_SESSION_TITLE, deriveSessionTitle } from "./sessionTitle.ts";
@@ -16,6 +18,8 @@ import { refuseNonUtf8 } from "./utf8File.ts";
 import type { Store } from "./store.ts";
 import { BENCH_BUSY_MESSAGE, RequestError } from "./setup/controller.ts";
 import { queueAdded } from "./midRun.ts";
+import { isAgentProvider, pickedTarget } from "./chatTarget.ts";
+import { afterRun } from "./fleet/moveOn.ts";
 import { writeWholeSync } from "./writeWhole.ts";
 import { noteRestored } from "./watch.ts";
 import { expandCommand } from "./slashCommands.ts";
@@ -29,6 +33,8 @@ import type { RunLoopApi } from "./runLoop.ts";
 export interface RunControlContext {
   readonly store: Store;
   readonly config: ConfigStore;
+  /** For moving a failed job to the next line of its card. */
+  readonly service: FaradayService;
   /** Live read of the class field: it is assigned after the context literal is built. */
   readonly setup: SetupController;
   /** Read live from the class: the Maps are shared and filled while runs wait. */
@@ -41,6 +47,8 @@ export interface RunControlContext {
   /** Stays on the class. Passed as closures so the event sequence and audit log are unchanged. */
   audit: FaradayService["audit"];
   emitEvent: FaradayService["emitEvent"];
+  /** A message for an agent app. It needs the whole service. */
+  agentTurn: (sessionId: string, input: RunRequest, target: PickedTarget, approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision>) => TurnHandle;
   /** Live read of the run loop namespace, which is built after this context. */
   readonly runLoop: RunLoopApi;
 }
@@ -97,7 +105,8 @@ export async function awaitApproval(
   if (handler) {
     let decision: ApprovalDecision = "deny";
     try {
-      decision = await handler(action, verdict);
+      // A Stop ends the wait too: a question at a terminal would otherwise hold the run open until it was answered.
+      decision = await Promise.race([handler(action, verdict), runCancellation(ctx, runId).promise]);
     } catch {
       decision = "deny";
     }
@@ -173,7 +182,7 @@ export function revokeGrant(ctx: RunControlContext, id: string): void {
   ctx.audit("grant.revoke", `Revoked grant ${id}`, {});
 }
 
-export function startTurn(ctx: RunControlContext, sessionId: string, input: RunRequest, options: { autonomous?: boolean; model?: string; noGrants?: boolean; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision> } = {}): TurnHandle {
+export function startTurn(ctx: RunControlContext, sessionId: string, input: RunRequest, options: { autonomous?: boolean; model?: string; noGrants?: boolean; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision>; moved?: boolean } = {}): TurnHandle {
   // A model benchmark owns the local model. Its throwaway service has its own idle SetupController, so it is not blocked.
   if (ctx.setup.benchRunning()) throw new Error(BENCH_BUSY_MESSAGE);
   const session = ctx.store.getSession(sessionId);
@@ -191,6 +200,13 @@ export function startTurn(ctx: RunControlContext, sessionId: string, input: RunR
   const { mode, access, route } = resolveRunDefaults(ctx.config.config.harness, asked.mode ? { ...input, mode: asked.mode } : input);
   if (access === "full" && input.confirmFull !== FULL_ACCESS_PHRASE) {
     throw new Error(`Type exactly "${FULL_ACCESS_PHRASE}" to use Full access.`);
+  }
+  // Read once, here: a pick made while this run works is for the next message.
+  const target = options.model ? undefined : pickedTarget(input.target ?? session.target);
+  // An agent app has its own way. The route "This computer only" keeps the message here instead.
+  if (target && isAgentProvider(target.provider) && route !== "private") {
+    if (options.autonomous || options.noGrants) throw new RequestError(409, "A helper app is only started by you, at this computer. Nothing was sent.");
+    return ctx.agentTurn(sessionId, { ...input, text, mode }, target, options.approve);
   }
   const run: RunRecord = {
     id: newId("run"),
@@ -213,12 +229,16 @@ export function startTurn(ctx: RunControlContext, sessionId: string, input: RunR
     ctx.emitEvent(sessionId, run.id, "session.titled", { title, source: "auto" });
   }
   const refs = bindAttachments(ctx.config.dataDir, attached, sessionId);
-  ctx.emitEvent(sessionId, run.id, "turn.started", { prompt: text, ...(asked.typed ? { typed: asked.typed } : {}), mode, access, route, ...(refs.length ? { attachments: refs } : {}) });
+  ctx.emitEvent(sessionId, run.id, "turn.started", { prompt: text, ...(asked.typed ? { typed: asked.typed } : {}), mode, access, route, ...(refs.length ? { attachments: refs } : {}), ...(options.moved ? { moved: true } : {}), ...(options.autonomous || options.noGrants ? { unattended: true } : {}) });
   // The same rule as for files Faraday reads itself: from here on this chat stays with the models on this computer.
   if (refs.length && !isPersonalChat(ctx.store, sessionId)) ctx.emitEvent(sessionId, run.id, "note", { kind: "personal", text: "You attached a file. From here on this chat stays with the models on your computer." });
   ctx.audit("turn.started", `Started a ${mode} turn in ${workspace.name}`, { sessionId, runId: run.id, data: { access, route } });
   const skills = Array.isArray(input.skills) ? input.skills.filter((name): name is string => typeof name === "string") : [];
-  void ctx.runLoop.executeRun(run.id, { ...options, allowDemo: input.allowDemo === true }, skills).catch((error) => {
+  // Only the owner's own message with no model picked moves to another line when it fails.
+  const mayMove = !options.autonomous && !options.noGrants && !options.model && !options.approve && !options.moved && !target;
+  void ctx.runLoop.executeRun(run.id, { ...options, allowDemo: input.allowDemo === true, ...(target ? { target } : {}) }, skills).then((result) => {
+    if (mayMove && result.status === "failed") void afterRun(ctx.service, sessionId, run.id);
+  }).catch((error) => {
     finishRunWithError(ctx, run.id, sessionId, error instanceof Error ? error.message : String(error));
   });
   return { runId: run.id, sessionId };
@@ -236,15 +256,46 @@ export function addToRun(ctx: RunControlContext, runId: string, text: string): {
   return { id: added.id };
 }
 
+const STOP_WAIT_MS = 10_000;
+
 export function cancelRun(ctx: RunControlContext, runId: string): void {
   // Only a run still in progress can be stopped. Recording a stop for a finished or unknown run would never be cleared.
   const run = ctx.store.getRun(runId);
   if (!run || ["done", "failed", "cancelled"].includes(run.status)) return;
+  const owner = ctx.store.runOwner(runId);
+  if (owner && owner.pid !== process.pid) {
+    // Another program is doing this work. It sees the request within a moment and stops itself.
+    if (ownerAlive(owner)) return ctx.store.requestStop(runId);
+    // That program is gone, so nothing is working on this any more.
+    denyRunOwnerRequests(ctx, runId);
+    ctx.store.updateRun(runId, { status: "cancelled", error: "Stopped. The program that was running this had already ended.", finishedAt: nowUnix() });
+    ctx.emitEvent(run.sessionId, runId, "turn.failed", { error: "Stopped. The program that was running this had already ended." });
+    return;
+  }
   ctx.cancelledRuns.add(runId);
   runCancellation(ctx, runId).promise.catch(() => undefined);
   ctx.runCancellations.get(runId)?.reject(new Error("Run cancelled."));
   ctx.runCancellations.get(runId)?.controller.abort();
   denyRunOwnerRequests(ctx, runId);
+}
+
+/** Stop as the owner presses it: it answers only once the job has ended, and says so when it could not end it. */
+export async function stopRun(ctx: RunControlContext, runId: string, waitMs = STOP_WAIT_MS): Promise<void> {
+  const ended = (): boolean => ["done", "failed", "cancelled"].includes(ctx.store.getRun(runId)?.status ?? "");
+  if (!ctx.store.getRun(runId)) throw new RequestError(404, "Faraday has no such job, so nothing was stopped.");
+  if (ended()) throw new RequestError(409, "That job had already finished, so there was nothing to stop.");
+  cancelRun(ctx, runId);
+  for (const until = Date.now() + waitMs; !ended(); ) {
+    if (Date.now() >= until) throw new RequestError(409, "Faraday asked this job to stop, but it has not stopped yet. Turning Faraday off and on ends it, unless a terminal command started it.");
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+  }
+}
+
+/** Forgets what was kept to stop a run that has ended. */
+export function clearRun(ctx: RunControlContext, runId: string): void {
+  ctx.cancelledRuns.delete(runId);
+  ctx.runCancellations.delete(runId);
+  ctx.ownerWaitMs.delete(runId);
 }
 
 /** A stopped run's pending approvals are denied and its questions cancelled, so answering late cannot run a tool. */
@@ -330,14 +381,23 @@ export function askOwner(ctx: RunControlContext, sessionId: string, runId: strin
   const timeoutMs = Math.max(5_000, Number(process.env.FARADAY_QUESTION_TIMEOUT_MS ?? 900_000) || 900_000);
   return new Promise<string>((resolvePromise) => {
     const timer = setTimeout(() => {
-      if (!ctx.questionWaiters.has(record.id)) return;
-      ctx.questionWaiters.delete(record.id);
-      ctx.store.cancelQuestion(record.id);
-      ctx.emitEvent(sessionId, runId, "question.answered", { questionId: record.id, answer: "(timed out)", status: "cancelled" });
-      resolvePromise("The owner did not answer before the question timed out. Continue with your best judgement or stop and explain what you need.");
+      if (ctx.questionWaiters.has(record.id)) leaveUnanswered(ctx, record, "(timed out)");
     }, timeoutMs);
     ctx.questionWaiters.set(record.id, { resolve: resolvePromise, timer });
   });
+}
+
+/** Ends a question nobody answered. The run goes on, told that this was not a yes. */
+function leaveUnanswered(ctx: RunControlContext, question: OwnerQuestion, shown: string): OwnerQuestion {
+  const updated = ctx.store.cancelQuestion(question.id);
+  ctx.emitEvent(question.sessionId, question.runId, "question.answered", { questionId: question.id, answer: shown, status: "cancelled" });
+  const waiter = ctx.questionWaiters.get(question.id);
+  if (waiter) {
+    clearTimeout(waiter.timer);
+    ctx.questionWaiters.delete(question.id);
+    waiter.resolve(NOBODY_ANSWERED);
+  }
+  return updated ?? question;
 }
 
 export function answerQuestion(ctx: RunControlContext, id: string, answer: string): OwnerQuestion {
@@ -346,6 +406,8 @@ export function answerQuestion(ctx: RunControlContext, id: string, answer: strin
   if (existing.status !== "pending") throw new Error(`This question is already ${existing.status}.`);
   const clean = answer.trim();
   if (!clean) throw new Error("Type an answer first.");
+  // The command line sends this when there is nobody to ask. It is not the owner's answer.
+  if (clean === NOBODY_ANSWERED) return leaveUnanswered(ctx, existing, "(nobody answered)");
   const updated = ctx.store.answerQuestion(id, clean);
   ctx.emitEvent(existing.sessionId, existing.runId, "question.answered", { questionId: id, answer: clean, status: "answered" });
   ctx.audit("question.answered", `Owner answered question ${id}`, { sessionId: existing.sessionId, runId: existing.runId, data: { questionId: id } });
@@ -361,6 +423,10 @@ export function answerQuestion(ctx: RunControlContext, id: string, answer: strin
 export function revertRun(ctx: RunControlContext, runId: string, options: { force?: boolean } = {}): { runId: string; restored: number; skipped: string[] } {
   const run = ctx.store.getRun(runId);
   if (!run) throw new Error("Run not found.");
+  // Not even with force: what the job writes next would be mixed with what was put back.
+  // The same goes for a later job of this chat, such as "continue", that works on the same files.
+  const working = (status: string): boolean => !["done", "failed", "cancelled"].includes(status);
+  if (working(run.status) || ctx.store.listSessionRuns(run.sessionId).some((other) => working(other.status))) throw new Error("This job is still working. Stop it, then undo.");
   const workspace = ctx.store.getWorkspace(run.workspaceId);
   if (!workspace) throw new Error("Workspace not found.");
   const checkpoints = ctx.store.listRunCheckpoints(runId);
@@ -371,7 +437,11 @@ export function revertRun(ctx: RunControlContext, runId: string, options: { forc
     if (seen.has(checkpoint.path)) return false;
     seen.add(checkpoint.path);
     const full = checkpointPath(workspace.path, checkpoint.path);
-    const current = keptBytes(checkpoint.path, checkpoint.after) ? (existsSync(full) ? keepBytes(readFileSync(full)) : null) : readMaybe(full);
+    // Deleted by the run: putting it back overwrites nothing unless something is there again.
+    if (checkpoint.after === null) return existsSync(full);
+    const bytes = keptBytes(checkpoint.path, checkpoint.after);
+    if (bytes) return !existsSync(full) || !bytes.equals(readFileSync(full));
+    const current = readMaybe(full);
     if (current === null) return checkpoint.existed;
     return checkpoint.existed ? current !== checkpoint.after : current !== checkpoint.after;
   });
@@ -388,6 +458,7 @@ export function revertRun(ctx: RunControlContext, runId: string, options: { forc
       // A Word or Excel file is put back byte for byte.
       const bytes = keptBytes(checkpoint.path, checkpoint.before);
       if (!keptBytes(checkpoint.path, checkpoint.after)) refuseNonUtf8(full, checkpoint.path);
+      if (checkpoint.existed) mkdirSync(dirname(full), { recursive: true });
       if (checkpoint.existed && bytes) {
         writeWholeSync(full, bytes);
         restored++;
@@ -418,6 +489,8 @@ export function createRunControlApi(ctx: RunControlContext) {
     revokeGrant: bindCtx(ctx, revokeGrant),
     startTurn: bindCtx(ctx, startTurn),
     cancelRun: bindCtx(ctx, cancelRun),
+    stopRun: bindCtx(ctx, stopRun),
+    clearRun: bindCtx(ctx, clearRun),
     addToRun: bindCtx(ctx, addToRun),
     denyRunOwnerRequests: bindCtx(ctx, denyRunOwnerRequests),
     runCancellation: bindCtx(ctx, runCancellation),

@@ -15,7 +15,7 @@ import { AutomatePage } from "./pages/AutomatePage.tsx";
 import { ConnectPage } from "./pages/ConnectPage.tsx";
 import { ControlPage } from "./pages/ControlPage.tsx";
 import { SetupWizard } from "./pages/SetupWizard.tsx";
-import { LogoMark } from "./LogoMark.tsx";
+import { FaradayFace } from "./FaradayPicture.tsx";
 import "./avatars.css";
 import { CommandPalette } from "./CommandPalette.tsx";
 import type { PaletteHandlers } from "./CommandPalette.tsx";
@@ -275,7 +275,7 @@ export default function App() {
       <div className="fa-boot">
         <div className="fa-boot-inner">
           <div className="fa-landing-mark">
-            <LogoMark width={64} height={26} fontPx={6.5} label="Faraday boot: waking the command center" className="fa-boot-nebula" />
+            <FaradayFace width={220} label="Faraday boot: waking the command center" />
           </div>
           <h1>Faraday 2</h1>
           {bootError ? (
@@ -302,8 +302,8 @@ export default function App() {
       <a className="fa-skip" href="#faraday-main">Skip to content</a>
       <aside className={`fa-sidebar ${sidebarOpen ? "is-open" : ""}`}>
         <div className="fa-brand">
-          <span className="fa-brand-mark fa-orb fa-orb-small">
-            <LogoMark width={18} height={7} fontPx={5} small label="Faraday" className="fa-orb-nebula" />
+          <span className="fa-brand-mark">
+            <FaradayFace width={66} label="Faraday" />
           </span>
           <div className="fa-brand-text">
             <strong title="FARADAY">FARADAY</strong>

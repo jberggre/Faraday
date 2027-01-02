@@ -4,99 +4,99 @@
     "approval-approved": {
       "contextNotes": [
         {
-          "prefixHash": "b5ed98e23bbd2b7a",
-          "estimatedTokens": 1797,
-          "systemTokens": 1794
+          "prefixHash": "97eb380dcb23954b",
+          "estimatedTokens": 1885,
+          "systemTokens": 1882
         }
       ]
     },
     "approval-denied": {
       "contextNotes": [
         {
-          "prefixHash": "b5ed98e23bbd2b7a",
-          "estimatedTokens": 1797,
-          "systemTokens": 1794
+          "prefixHash": "97eb380dcb23954b",
+          "estimatedTokens": 1885,
+          "systemTokens": 1882
         }
       ]
     },
     "cancel-mid-step": {
       "contextNotes": [
         {
-          "prefixHash": "483cbf532e3e2b4c",
-          "estimatedTokens": 1184,
-          "systemTokens": 1178
+          "prefixHash": "e1fb9f2c2a544ea0",
+          "estimatedTokens": 1243,
+          "systemTokens": 1237
         }
       ]
     },
     "subagent-delegation": {
       "contextNotes": [
         {
-          "prefixHash": "b5ed98e23bbd2b7a",
-          "estimatedTokens": 1804,
-          "systemTokens": 1794
+          "prefixHash": "97eb380dcb23954b",
+          "estimatedTokens": 1892,
+          "systemTokens": 1882
         }
       ]
     },
     "tool-error": {
       "contextNotes": [
         {
-          "prefixHash": "483cbf532e3e2b4c",
-          "estimatedTokens": 1183,
-          "systemTokens": 1178
+          "prefixHash": "e1fb9f2c2a544ea0",
+          "estimatedTokens": 1242,
+          "systemTokens": 1237
         }
       ]
     },
     "repeat-call-guard": {
       "contextNotes": [
         {
-          "prefixHash": "483cbf532e3e2b4c",
-          "estimatedTokens": 1184,
-          "systemTokens": 1178
+          "prefixHash": "e1fb9f2c2a544ea0",
+          "estimatedTokens": 1243,
+          "systemTokens": 1237
         }
       ]
     },
     "context-trim": {
       "contextNotes": [
         {
-          "prefixHash": "483cbf532e3e2b4c",
-          "estimatedTokens": 1183,
-          "systemTokens": 1178
+          "prefixHash": "e1fb9f2c2a544ea0",
+          "estimatedTokens": 1242,
+          "systemTokens": 1237
         }
       ]
     },
     "step-limit": {
       "contextNotes": [
         {
-          "prefixHash": "483cbf532e3e2b4c",
-          "estimatedTokens": 1184,
-          "systemTokens": 1178
+          "prefixHash": "e1fb9f2c2a544ea0",
+          "estimatedTokens": 1243,
+          "systemTokens": 1237
         }
       ]
     },
     "spend-cap-stop": {
       "contextNotes": [
         {
-          "prefixHash": "c341198a276bfc19",
-          "estimatedTokens": 1287,
-          "systemTokens": 1281
+          "prefixHash": "40aaec1975e4e418",
+          "estimatedTokens": 1345,
+          "systemTokens": 1339
         }
       ]
     },
     "stop-mid-run": {
       "contextNotes": [
         {
-          "prefixHash": "483cbf532e3e2b4c",
-          "estimatedTokens": 1182,
-          "systemTokens": 1178
+          "prefixHash": "e1fb9f2c2a544ea0",
+          "estimatedTokens": 1241,
+          "systemTokens": 1237
         }
       ]
     },
     "approval-revoked-mid-run": {
       "contextNotes": [
         {
-          "prefixHash": "b5ed98e23bbd2b7a",
-          "estimatedTokens": 1797,
-          "systemTokens": 1794
+          "prefixHash": "97eb380dcb23954b",
+          "estimatedTokens": 1885,
+          "systemTokens": 1882
         }
       ]
     }

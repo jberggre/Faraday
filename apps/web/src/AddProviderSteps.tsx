@@ -1,7 +1,8 @@
 // Steps 2 and 3 of the add-provider wizard. Thin: the rules live in addProviderModel.ts.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { NotifyFn } from "./types.ts";
 import { Button } from "./ui.tsx";
+import { SECRET_FIELD } from "./secretField.ts";
 import { WrappedWindowPanel } from "./WrappedWindow.tsx";
 import {
   OPENROUTER_OAUTH_ROUTE_EXISTS,
@@ -17,7 +18,7 @@ import {
   validateModel,
   type TestOutcome,
 } from "./addProviderModel.ts";
-import { addProvider, saveProviderKey, startOpenRouterSignIn, testProvider, type ProviderEntry } from "./providerApi.ts";
+import { addProvider, saveProviderKey, startOpenRouterSignIn, testProvider, type ProviderEntry, loadProviderModels } from "./providerApi.ts";
 
 /** Step 2. The key field is write-only: it clears after a save and the page only says "Key saved". */
 export function IdentityStep({
@@ -113,9 +114,7 @@ export function IdentityStep({
             <label className="fa-field">
               <span>API key</span>
               <input
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
+                {...SECRET_FIELD}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 aria-invalid={error ? true : undefined}
@@ -175,6 +174,22 @@ export function ConfigStep({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<TestOutcome | null>(null);
   const isAdded = added || entry.added;
+  const [listed, setListed] = useState<string[]>([]);
+  // A provider's list needs it added with a key, which saving the key does where nothing else is needed.
+  useEffect(() => {
+    let alive = true;
+    loadProviderModels(entry.id).then(
+      (found) => {
+        if (!alive || found.models.length < 2) return;
+        setListed(found.models);
+        setModel(found.current);
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [entry.id, isAdded]);
   const requiresAccountId = needsAccountId(entry);
   const allowed = canAddProvider(entry, keySaved || entry.hasSecret);
 
@@ -218,18 +233,28 @@ export function ConfigStep({
       <h3 className="fa-card-title">Choose a model for {entry.label}</h3>
       <label className="fa-field">
         <span>Model</span>
-        <input
-          type="text"
-          autoComplete="off"
-          spellCheck={false}
-          value={model}
-          onChange={(event) => setModel(event.target.value)}
-          aria-invalid={error ? true : undefined}
-          aria-describedby="model-help"
-        />
+        {listed.length > 0 ? (
+          <select value={model} onChange={(event) => setModel(event.target.value)} aria-describedby="model-help">
+            {listed.map((id) => (
+              <option key={id} value={id}>
+                {id}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <input
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={model}
+            onChange={(event) => setModel(event.target.value)}
+            aria-invalid={error ? true : undefined}
+            aria-describedby="model-help"
+          />
+        )}
       </label>
       <p className="fa-small-note" id="model-help">
-        {entry.defaultModel ? "Faraday filled in a suggested model. Change it if you want another." : "Type the model name from the provider's page."}
+        {listed.length > 0 ? "These are the models your key can use." : entry.defaultModel ? "Faraday filled in a suggested model. Change it if you want another." : "Type the model name from the provider's page."}
       </p>
       {requiresAccountId && (
         <>
@@ -253,8 +278,8 @@ export function ConfigStep({
       {error && <p className="fa-form-error" role="alert">{error}</p>}
 
       <div className="fa-form-actions">
-        <Button variant="primary" size="sm" disabled={busy || isAdded || !allowed} onClick={() => void addNow()}>
-          {isAdded ? "Added" : busy ? "Adding..." : "Add provider"}
+        <Button variant="primary" size="sm" disabled={busy || (isAdded && listed.length === 0) || !allowed} onClick={() => void addNow()}>
+          {busy ? "Saving..." : isAdded ? (listed.length > 0 ? "Use this model" : "Added") : "Add provider"}
         </Button>
         <Button size="sm" disabled={!isAdded || testing} onClick={() => void runTest()}>
           {testing ? "Testing..." : "Test"}

@@ -26,6 +26,8 @@ export interface SendState {
 export interface Answerer {
   model: string;
   seesImages: boolean;
+  /** A model on this computer that describes pictures for one that cannot see them. */
+  reader?: string;
   /** The chosen route is an online model, so a model on this computer answers instead. */
   instead: boolean;
 }
@@ -36,7 +38,9 @@ export function beforeSending(state: SendState, answerer: Answerer | null): { bl
   let blocked = state.uploading || state.failed;
   if (state.failed) lines.push("Remove the file that could not be added, then send.");
   if (state.hasImage && !answerer) blocked = true;
-  if (state.hasImage && answerer && !answerer.seesImages) {
+  if (state.hasImage && answerer && !answerer.seesImages && answerer.reader) {
+    lines.push(`${answerer.model} can't see pictures, so ${answerer.reader} will describe them to it.`);
+  } else if (state.hasImage && answerer && !answerer.seesImages) {
     blocked = true;
     lines.push(`${answerer.model} can't see pictures. Choose a model that can, or remove the picture.`);
   }

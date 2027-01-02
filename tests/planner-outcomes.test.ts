@@ -39,14 +39,14 @@ function setFit(db: DatabaseSync, value: number): void {
   applyFitUpdate(db, id, NOW);
 }
 
-test("the outcome counter arrives by ledger version 6", () => {
+test("the outcome counter arrives by ledger version 7", () => {
   const db = freshDb();
-  assert.equal(LEDGER_VERSION, 6);
+  assert.equal(LEDGER_VERSION, 10);
   const row = db.prepare("SELECT version FROM ledger_meta LIMIT 1").get() as { version: number };
-  assert.equal(row.version, 6);
+  assert.equal(row.version, 10);
   migrateLedger(db);
   const again = db.prepare("SELECT version FROM ledger_meta LIMIT 1").get() as { version: number };
-  assert.equal(again.version, 6);
+  assert.equal(again.version, 10);
   db.close();
 });
 

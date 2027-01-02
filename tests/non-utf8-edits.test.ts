@@ -73,9 +73,10 @@ function undo(root: string, kind: "run" | "lane", existed: boolean, force: boole
   const checkpoint = { id: "c", path: "f.txt", existed, before: existed ? "old\n" : null, after: "new\n" };
   const ctx = {
     store: {
-      getRun: () => ({ sessionId: "s", workspaceId: "w" }),
+      getRun: () => ({ sessionId: "s", workspaceId: "w", status: "done" }),
       getLane: () => ({ id: "r", workspaceId: "w" }),
       getWorkspace: () => ({ id: "w", path: root }),
+      listSessionRuns: () => [],
       listRunCheckpoints: () => [checkpoint],
       markCheckpointReverted() {},
     },

@@ -46,6 +46,9 @@ export function messageProblems(message: string, source: string, answer = ""): s
   return [...new Set(problems)];
 }
 
+/** What in a passed message is not in the file itself. The owner's answer and change do not count here. */
+export const notInFile = (message: string, file: string): string[] => messageProblems(message, file, "answered").filter((problem) => /\bfile\b/.test(problem));
+
 const prompt = ({ task, name, text, today, change, before, answer }: MessageInput) => `Write one short message the owner of this computer can send. Today is ${today}.
 
 What it is for: ${task}

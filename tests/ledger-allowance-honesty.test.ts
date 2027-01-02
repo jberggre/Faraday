@@ -7,7 +7,7 @@ import { routeLedger, type LedgerPoolView } from "../apps/daemon/src/ledgerRoute
 import { migrateLedger } from "../packages/kernel/src/ledger/schema.ts";
 import { seedRoutingConfig } from "../packages/kernel/src/ledger/seed.ts";
 import { LedgerStore } from "../packages/kernel/src/ledger/ledgerStore.ts";
-import { allowanceText, splitPools } from "../apps/web/src/ledgerModel.ts";
+import { allowanceText } from "../apps/web/src/ledgerModel.ts";
 import { tempDir } from "./helpers.ts";
 import { answeringWith } from "../apps/web/src/helperState.ts";
 
@@ -35,8 +35,6 @@ test("with nothing connected, no window has a number", () => {
     assert.ok(!list.some((p) => p.id === "pool-sambanova-free" || p.id === "pool-gemini-cli"));
     assert.equal(list.find((p) => p.id === "pool-openrouter-free")?.link.connect, "provider");
     assert.equal(list.find((p) => p.id === "pool-agy-free")?.link.connect, "marketplace");
-    assert.equal(splitPools(list).shown.length, 0);
-    assert.equal(splitPools(list).folded.length, list.length);
   } finally {
     tmp.cleanup();
   }
@@ -69,6 +67,16 @@ test("counted use gives a number that says whose count it is, and only while con
     assert.equal(on.lastEventAt, "2026-12-20T13:00:00.000Z");
     const off = pools(tmp.dir).find((p) => p.id === "pool-copilot-free");
     assert.ok(!off || off.windows[0]?.remainingFraction === null);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("Freebuff's row says why it is not counted as a helper", () => {
+  const tmp = tempDir();
+  try {
+    const row = pools(tmp.dir, { helpers: { freebuff: "installed" } }).find((p) => p.id === "pool-freebuff-plan")!;
+    assert.match(row.link.label, /not counted as a helper/);
   } finally {
     tmp.cleanup();
   }

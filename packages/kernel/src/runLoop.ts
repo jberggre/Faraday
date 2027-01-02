@@ -2,7 +2,13 @@
 // Reached through service.runLoop. Every read of config, store and run state goes through the context
 // at the moment of use, so settings changed while a run is in flight are seen by that run.
 
+import { startJob } from "./workFolder.ts";
+import { existsSync } from "node:fs";
+import { heldIn } from "./heldFiles.ts";
+import { settleWrites } from "./heldWrites.ts";
 import { afterNudge, promisesStep } from "./narration.ts";
+import { MODEL_HINT, NO_MODEL_LINE, NO_PICTURE_CHECK_LINE, NOT_LOOKED_AT, wantsPrintableModel } from "./make3dModel.ts";
+import { approvedPictureHint } from "./make3dFigure.ts";
 import { KEEPS_AFTER_CHAT } from "./remember.ts";
 import type { MailDesk } from "./mail/account.ts";
 import { mailToolNames } from "./mail/tools.ts";
@@ -10,10 +16,11 @@ import { CHAT_SEARCH_TOOL, hasSearchableChats } from "./chatSearch.ts";
 import { chatMemory } from "./chatMemory.ts";
 import { readPictureSettings } from "./pictureComfy.ts";
 import { falsePictureClaim, NO_PICTURE_LINE } from "./pictureClaims.ts";
+import { claimCorrection } from "./claimCheck.ts";
 import { BROWSER_TOOL_NAMES } from "./webBrowser/tools.ts";
 import { readBrowserSettings } from "./webBrowser/settings.ts";
 import { probeSandbox } from "@faraday/sys";
-import type { Action, AgentRole, ApprovalDecision, KnowledgeDoc, PolicyVerdict, RunMode } from "@faraday/protocol";
+import type { PickedTarget, Action, AgentRole, ApprovalDecision, KnowledgeDoc, PolicyVerdict, RunMode } from "@faraday/protocol";
 import { newId, nowUnix } from "@faraday/protocol";
 import { looseLines } from "./loosePasswords.ts";
 import { noteKeeps, screenPerson, unattendedRuns } from "./askWords.ts";
@@ -21,12 +28,16 @@ import { checkOutbound, policyOf, redactModelMessages } from "./fenceFloor.ts";
 import { takeGpuTurn } from "./gpuTurns.ts";
 import { createGuard, observeToolCall } from "./loopGuard.ts";
 import { createRepeatBreaker } from "./repeatBreaker.ts";
+import { asReference, copiesEarlier } from "./repeatReply.ts";
 import { AFTER_DECISION, DECISION_AGAIN, DECISION_MAX_TOKENS, REPEAT_REASON, beginDecision, readDecision, repeatError, stuckError, stuckOn, stuckReason } from "./backAndForth.ts";
 import type { RunGuard } from "./loopGuard.ts";
+import { heldRefusal } from "./helperAllowance.ts";
 import { capToolResult, compileContext, estimateTokens, messagesTokens, modelWindowFor, stubOlderToolResults, trimToBudget } from "./context.ts";
 import { ModelUnavailableError, mainLocalAdapter, noModelMessage } from "./models.ts";
 import type { ModelAdapter, ModelGateway, ModelMessage, ModelResponse, ModelToolSpec } from "./models.ts";
-import { agentsForJob, defaultAgents } from "./config.ts";
+import { defaultAgents } from "./config.ts";
+import { roleForKind } from "./fleet/team.ts";
+import { describePictures, findPictureReader } from "./fleet/pictureReader.ts";
 import type { ConfigStore } from "./config.ts";
 import type { ToolDefinition } from "./tools.ts";
 import type { McpManager } from "./mcpManager.ts";
@@ -92,6 +103,8 @@ export interface RunLoopContext {
   /** Stays on the class. Passed as closures so the spend and knowledge reads are unchanged. */
   sumSpendSince: (sinceSeconds: number) => number;
   relevantKnowledge: (prompt: string) => KnowledgeDoc[];
+  /** Removes the job's scratch files and says what it left in the project (workFolder.ts). */
+  tidyJob: (sessionId: string, runId: string) => void;
 }
 
 // The window the run budgets against: the local model's own, or a generous 100k for hosted models.
@@ -101,8 +114,7 @@ export function contextWindowOf(ctx: RunLoopContext, adapter: ModelAdapter): num
 
 export function pickAgentForMode(ctx: RunLoopContext, mode: RunMode): AgentRole {
   const agents = ctx.config.agents.length > 0 ? ctx.config.agents : defaultAgents();
-  const job = mode === "plan" ? "plan" : mode === "review" ? "review" : mode === "ask" ? "quick answer" : "build";
-  return agentsForJob(agents, job)[0] ?? agents[0];
+  return roleForKind(mode === "ask" ? "chat" : mode, agents);
 }
 
 // The run's last model-call metric carries how often the build guards fired.
@@ -116,7 +128,7 @@ export function recordRunGuards(ctx: RunLoopContext, state: { runId: string; las
   });
 }
 
-export async function executeRun(ctx: RunLoopContext, runId: string, options: { autonomous?: boolean; model?: string; allowDemo?: boolean; noGrants?: boolean; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision> }, requestedSkills: string[] = []): Promise<TurnResult> {
+export async function executeRun(ctx: RunLoopContext, runId: string, options: { autonomous?: boolean; model?: string; target?: PickedTarget; allowDemo?: boolean; noGrants?: boolean; approve?: (action: Action, verdict: PolicyVerdict) => Promise<ApprovalDecision> }, requestedSkills: string[] = []): Promise<TurnResult> {
   const run = ctx.store.getRun(runId);
   if (!run) throw new Error("Run not found.");
   const sessionId = run.sessionId;
@@ -155,7 +167,14 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
 
   try {
     if (state.privateMode && state.route !== "private") state.route = "private";
-    let resolved = await ctx.gateway.resolve(state.route, state.privateMode, options.model);
+    // The route "This computer only" overrides a pick that runs online. Otherwise a pick is used or the run stops.
+    const picked = options.target && (run.route !== "private" || ctx.gateway.targetStaysHere(options.target)) ? options.target : undefined;
+    const heldPick = picked && picked.provider !== "ollama" ? heldRefusal(ctx.config.dataDir, picked.provider, picked.provider) : null;
+    let resolved = picked
+      ? await ctx.gateway.resolveTarget(picked, state.privateMode || staysLocal(ctx.store, sessionId))
+      : await ctx.gateway.resolve(state.route, state.privateMode, options.model);
+    if (heldPick) throw new Error(heldPick);
+    if (picked) resolved = { ...resolved, explanation: { ...resolved.explanation, route: state.route } };
     // A chat with something private in its history stays on this computer, whatever route was picked.
     if (!isLocalModel(resolved.adapter) && staysLocal(ctx.store, sessionId)) {
       resolved = await ctx.gateway.resolve("private", true);
@@ -202,6 +221,9 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     }
     // Picture making is offered once it is set up. Read once, so the list stays the same for the whole run.
     const pictureNames = (state.mode === "build" || state.mode === "ask") && readPictureSettings(ctx.config.configDir).enabled ? ["make_picture"] : [];
+    // One printable object, through the checked design pipeline. Needs OpenSCAD, and a model on this computer
+    // because its design calls are not held to the spending limit.
+    const modelNames = state.mode === "build" && isLocalModel(adapter) && existsSync(process.env.FARADAY_OPENSCAD ?? "/usr/bin/openscad") ? ["make_3d_model"] : [];
     // The browser's tools are offered only while the owner has it switched on, and never to a private session.
     const browserNames = !state.privateMode && readBrowserSettings(ctx.config.dataDir).enabled ? BROWSER_TOOL_NAMES : [];
     // Mail and calendar are only offered to a model on this computer, and only what is connected.
@@ -209,7 +231,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     // Earlier chats too: for a model on this computer, in a run the owner started, by a role that may search memory.
     // Looked up once, so the list stays the same for the whole run.
     const chatNames = (state.mode === "build" || state.mode === "ask") && !state.autonomous && isLocalModel(adapter) && agent.tools.includes("memory_search") && hasSearchableChats(ctx.store, sessionId) ? [CHAT_SEARCH_TOOL] : [];
-    const requestedTools = [...agent.tools.filter((name) => ctx.tools.has(name)), ...mcpToolNames, ...browserNames, ...pictureNames, ...mailNames, ...chatNames];
+    const requestedTools = [...agent.tools.filter((name) => ctx.tools.has(name)), ...mcpToolNames, ...browserNames, ...pictureNames, ...modelNames, ...mailNames, ...chatNames];
     const allowedTools = new Set(requestedTools.filter((name) => !(state.privateMode && name === "delegate") && !(name === "watch" && !offer.watch) && !profile.toolsOff?.includes(name)));
     const toolSpecs = [...allowedTools]
       .map((name) => ctx.tools.get(name))
@@ -219,7 +241,19 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     const remembered = chatMemory(ctx.store.listEvents(sessionId).filter((ev) => ev.runId !== runId), ctx.store.listFacts(2000).filter((fact) => mayGo(fact.text)), state.prompt, isLocalModel(adapter));
     const priorEvents = remembered.events;
     const modelRoom = resolved.modelWindow ?? (adapter.kind === "local" ? ctx.config.config.models.localContextWindow : modelWindowFor(adapter.model));
-    const attached = await attachedContext(ctx.config.dataDir, adapter, modelRoom, priorEvents, ctx.store.listEvents(sessionId).filter((ev) => ev.runId === runId));
+    const attached = await attachedContext(ctx.config.dataDir, adapter, modelRoom, priorEvents, ctx.store.listEvents(sessionId).filter((ev) => ev.runId === runId), async (refs) => {
+      const reader = isLocalModel(adapter) ? await findPictureReader(ctx.config.config.models) : null;
+      if (!reader) return;
+      const signal = ctx.runControl.runCancellation(runId).controller.signal;
+      await takeGpuTurn(ctx, { sessionId, runId, adapter: reader, signal });
+      ctx.emitEvent(sessionId, runId, "note", { kind: "model", text: `${reader.model} is looking at the picture first, because ${adapter.model} cannot see pictures.` });
+      try {
+        await describePictures(ctx.config.dataDir, refs, reader, roleForKind("vision", ctx.config.agents), workspace, signal);
+      } catch (error) {
+        if (ctx.cancelledRuns.has(runId)) throw new Error("Run cancelled.");
+        ctx.emitEvent(sessionId, runId, "note", { kind: "attachments", text: `${reader.model} could not look at the picture: ${error instanceof Error ? error.message : String(error)}` });
+      }
+    });
     const history = attached.history;
     // An earlier attempt at this work that stopped early: tell the model what is already done.
     state.resume = planResume(ctx.store, ctx.tools, run, { workspacePath: workspace.path, autonomous: state.autonomous, hosted: !isLocalModel(adapter) });
@@ -240,7 +274,9 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       ask: state.autonomous ? async () => "" : (question: string, options: string[]) => ctx.runControl.untimedOwnerWait(runId, () => ctx.runControl.askOwner(sessionId, runId, question, options)),
     };
     const projectNotes: string[] = [];
-    for (const forRun of [projectRulesForRun, ownRulesForRun]) {
+    // Rules written from the owner's own files are not put in front of a model that runs online.
+    const rulesHeld = !isLocalModel(adapter) && [...heldIn(ctx.store, workspace.path)].some((file) => /(^|\/)(AGENTS|CLAUDE)\.md$/i.test(file));
+    for (const forRun of rulesHeld ? [] : [projectRulesForRun, ownRulesForRun]) {
       const rules = await forRun(rulesInput);
       if (ctx.cancelledRuns.has(runId)) throw new Error("Run cancelled.");
       if (rules.note) ctx.emitEvent(sessionId, runId, "note", { kind: "project-rules", status: rules.status, text: rules.note });
@@ -275,6 +311,8 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       compacted: compiled.compacted,
       ...(compiled.summarized > 0 ? { summarized: compiled.summarized } : {}),
       ...(remembered.facts.some((fact) => fact.privacy === "private") ? { localFacts: true } : {}),
+      // Ids only: the panel looks the words up, so no fact is copied into the chat record.
+      ...(remembered.facts.length > 0 ? { factIds: remembered.facts.map((fact) => fact.id) } : {}),
       notes: compiled.notes,
       segments: compiled.segmentSizes,
       skills: activeSkills.map((skill) => skill.name),
@@ -294,8 +332,19 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     const messages: ModelMessage[] = [...compiled.messages];
     // The run's own prompt is the last message compiled; trimming never drops it.
     const promptIndex = messages.length - 1;
-    const toolContext = ctx.toolCalls.toolContext(workspace, sessionId, runId, state.privateMode, () => adapter);
+    // The deadline is set below, before the first step, so it is read when a subagent starts.
+    let subagentDeadline: (() => number) | undefined;
+    const toolContext = ctx.toolCalls.toolContext(workspace, sessionId, runId, state.privateMode, () => adapter, true, () => ({
+      signal: ctx.runControl.runCancellation(runId).controller.signal,
+      ...(subagentDeadline ? { deadline: subagentDeadline } : {}),
+      addCost: (usd) => {
+        state.runSpend += usd;
+        const monthStart = Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), 1).getTime() / 1000);
+        return state.runSpend < ctx.config.config.spend.perRunCapUsd && ctx.sumSpendSince(monthStart) < ctx.config.config.spend.monthlyCapUsd;
+      },
+    }));
     ctx.store.updateRun(runId, { status: "acting" });
+    if (state.mode === "build") startJob(ctx.config.dataDir, sessionId, workspace.path);
     let pendingDelta = "";
     let deltaTimer: NodeJS.Timeout | null = null;
     const flushDeltas = (): void => {
@@ -324,6 +373,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     const turnMs = profile.turnMinutes ? profile.turnMinutes * 60_000 : harness.turnTimeoutMs;
     const deadline = Date.now() + turnMs;
     const remainingMs = (): number => deadline + (ctx.ownerWaitMs.get(runId) ?? 0) - Date.now();
+    subagentDeadline = () => deadline + (ctx.ownerWaitMs.get(runId) ?? 0);
     const timeoutMessage = `Turn timeout reached (${turnMs} ms). Finished steps are recorded. Send the same request again, or say continue, and Faraday picks up from there. For a longer reply, raise Turn timeout under Settings.`;
     let report: StepReport | null = null;
     const pace = createPace(adapter.model, sessionId);
@@ -334,6 +384,14 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     let bareReport = false;
     let truncatedInRow = 0;
     let nudged = false;
+    // A request for something to print goes through the checked tool, and cannot end quietly without it.
+    const wants = allowedTools.has("make_3d_model") && wantsPrintableModel(state.prompt);
+    const pending = allowedTools.has("make_3d_model") ? approvedPictureHint(ctx.store.listEvents(sessionId), runId, wants) : null;
+    const needsModel = wants || pending !== null;
+    const modelHint = pending ?? MODEL_HINT;
+    let modelAsked = false;
+    const madeModel = () => ctx.store.listEvents(sessionId).some((event) => event.runId === runId && event.type === "tool.finished" && event.data.name === "make_3d_model" && event.data.ok === true);
+    if (needsModel && !madeModel()) messages.push({ role: "user", content: modelHint });
     // What the model had answered when it was nudged, and how far the run had got.
     type Held = { asked: "step" | "check"; text: string; events: number };
     let held = null as Held | null;
@@ -402,6 +460,12 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       } catch (error) {
         flushDeltas();
         const detail = error instanceof Error ? error.message : String(error);
+        // A reply that failed part way is paid for, so it counts toward the spending caps.
+        const spent = error instanceof ModelUnavailableError ? error.spent : undefined;
+        if (spent) {
+          state.runSpend += spent.costUsd;
+          ctx.store.addMetric({ id: newId("met"), at: nowUnix(), kind: "model_call", name: adapter.model, ...spent, durationMs: Date.now() - callStarted, meta: { runId, sessionId, route: state.route, failed: true } });
+        }
         // The model call is cut off when the run's own time is up. That is the time limit, not a broken model.
         if (!ctx.cancelledRuns.has(runId) && remainingMs() <= 50) throw new Error(timeoutMessage);
         // Thinking that outlasts the time for one reply is a lost step, and the same question is asked again without it.
@@ -444,6 +508,19 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       return response;
     };
     let addedChecked = false;
+    /** The reply, with a correction under it when it reports work that no recorded step did. */
+    const checked = (text: string): string => {
+      const events = ctx.store.listEvents(sessionId);
+      const resumed = (state.resume?.fromRunIds ?? []).flatMap((id) => {
+        const earlier = ctx.store.getRun(id);
+        return earlier && earlier.sessionId !== sessionId ? ctx.store.listEvents(earlier.sessionId).filter((e) => e.runId === id) : [];
+      });
+      const given = [compiled.messages[0]?.content, compiled.messages.at(-1)?.content].join("\n");
+      const tools = events.filter((e) => e.runId === runId && e.type === "tool.requested").length;
+      const correction = claimCorrection(text, [...events, ...resumed], given, tools);
+      return correction ? `${text}\n\n${correction}` : text;
+    };
+    let askedAfresh = false;
     for (let step = 0; step < stepLimit && !state.halted; step++) {
       state.stepCount = step + 1;
       if (ctx.stopped) throw new Error("The daemon is shutting down.");
@@ -663,12 +740,19 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       if (response.toolCalls.length === 0) {
         // A reply that only describes a step, or is empty, gets one nudge per run before it counts as the final answer.
         const replyText = response.text.trim();
+        // A copy of an earlier reply, before anything else was done: asked once more, then whatever comes is the answer.
+        if (!askedAfresh && isLocalModel(adapter) && messages.length === compiled.messages.length && step < stepLimit - 2 && copiesEarlier(replyText, messages)) {
+          askedAfresh = true;
+          ctx.emitEvent(sessionId, runId, "note", { kind: "retry", text: "The model started repeating an earlier reply, so Faraday asked it again." });
+          messages.splice(0, messages.length, ...asReference(messages));
+          continue;
+        }
         // Something was added while this answer was being written: show the answer, then go on with the addition.
         if (hasAdded(ctx.store, runId) && step < stepLimit - 2) {
-          const said = answerNow(replyText);
+          const said = checked(answerNow(replyText));
           held = null;
           if (said) {
-            ctx.emitEvent(sessionId, runId, "assistant.message", { text: said, model: response.model, kind: response.kind });
+            ctx.emitEvent(sessionId, runId, "assistant.message", { text: said, model: response.model, ...(adapter.kind === "hosted" ? { provider: adapter.id } : {}), kind: response.kind });
             messages.push({ role: "assistant", content: said });
           }
           continue;
@@ -727,8 +811,16 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
           messages.push({ role: "user", content: "You changed files but did not run a check afterwards. If the project has tests or a build, run them now, or say in one sentence why you can't. If there is nothing to run, don't write about tests or about what you can't run. Finish with a short report for the person: what you made or changed, the file name, how to open or use it, and in one short sentence that it wasn't tested." });
           continue;
         }
+        if (needsModel && !modelAsked && !madeModel() && !ctx.store.listEvents(sessionId).some((event) => event.runId === runId && event.type === "tool.requested" && event.data.name === "make_3d_model") && step < stepLimit - 2) {
+          modelAsked = true;
+          if (replyText) messages.push({ role: "assistant", content: response.text });
+          messages.push({ role: "user", content: modelHint });
+          continue;
+        }
         const answer = answerNow(replyText);
         state.finalText = answer || "(The model returned an empty reply.)";
+        if (needsModel && !madeModel()) state.finalText += `\n\n${NO_MODEL_LINE}`;
+        if (ctx.store.listEvents(sessionId).some((event) => event.runId === runId && event.type === "tool.finished" && event.data.name === "make_3d_model" && String(event.data.output ?? "").includes(NOT_LOOKED_AT))) state.finalText += `\n\n${NO_PICTURE_CHECK_LINE}`;
         if (state.mode === "build" && guard.codeState) state.finalText += `\n\n${codeNote(guard.codeState)}`;
         else if (passedLine) state.finalText += `\n\n${passedLine}`;
         const stillMissing = added.length > 0 ? missingFiles(workspace.path, [state.prompt, ...added]) : [];
@@ -736,7 +828,8 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
         // A reply that says a picture was made, in a turn where nothing ran, gets a note saying none was.
         const ran = ctx.store.listEvents(sessionId).some((event) => event.runId === runId && event.type === "tool.finished" && event.data.ok === true);
         if (!ran && allowedTools.has("make_picture") && falsePictureClaim(state.finalText, state.prompt, ctx.store.listArtifacts(sessionId).some((made) => (made.kind as string) === "picture"))) state.finalText += `\n\n${NO_PICTURE_LINE}`;
-        ctx.emitEvent(sessionId, runId, "assistant.message", { text: state.finalText, model: response.model, kind: response.kind });
+        state.finalText = checked(state.finalText);
+        ctx.emitEvent(sessionId, runId, "assistant.message", { text: state.finalText, model: response.model, ...(adapter.kind === "hosted" ? { provider: adapter.id } : {}), kind: response.kind });
         messages.push({ role: "assistant", content: state.finalText });
         break;
       }
@@ -812,7 +905,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       if (state.endWith) {
         state.finalText = state.endWith;
         state.halted = true;
-        ctx.emitEvent(sessionId, runId, "assistant.message", { text: state.finalText, model: adapter.model, kind: adapter.kind });
+        ctx.emitEvent(sessionId, runId, "assistant.message", { text: state.finalText, model: adapter.model, ...(adapter.kind === "hosted" ? { provider: adapter.id } : {}), kind: adapter.kind });
         break;
       }
 
@@ -839,7 +932,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       const steps = stepsOf(ctx.store.listEvents(sessionId).filter((ev) => ev.runId === runId), ctx.tools, workspace.path);
       state.finalText = finished && report ? report.text : unfinishedReport(stepLimit, report, [...steps.values()], unchecked, early?.reason, note);
       if (note && finished) state.finalText += `\n\n${note}`;
-      ctx.emitEvent(sessionId, runId, "assistant.message", { text: state.finalText, model: adapter.model, kind: adapter.kind });
+      ctx.emitEvent(sessionId, runId, "assistant.message", { text: state.finalText, model: adapter.model, ...(adapter.kind === "hosted" ? { provider: adapter.id } : {}), kind: adapter.kind });
       if (!finished) throw new Error(early?.error ?? stepLimitError(stepLimit));
     }
 
@@ -848,6 +941,8 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     }
 
     for (const skill of activeSkills) ctx.skills.markSkillUsed(skill.name);
+    // While the last check fails the job is not finished, so its files stay.
+    if (typeof guard.codeState !== "object") ctx.tidyJob(sessionId, runId);
     ctx.store.updateRun(runId, { status: "done", finishedAt: nowUnix() });
     ctx.store.updateSession(sessionId, { lastMessage: state.finalText.slice(0, 160), bumpTurn: true });
     ctx.emitEvent(sessionId, runId, "turn.finished", {
@@ -872,6 +967,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
       data: { costUsd: state.runSpend, route: state.route },
     });
     recordRunGuards(ctx, state);
+    settleWrites(ctx.store, workspace.path, sessionId, runId);
     ctx.cancelledRuns.delete(runId);
     ctx.runCancellations.delete(runId);
     ctx.ownerWaitMs.delete(runId);
@@ -881,6 +977,7 @@ export async function executeRun(ctx: RunLoopContext, runId: string, options: { 
     return result;
   } catch (error) {
     recordRunGuards(ctx, state);
+    settleWrites(ctx.store, workspace.path, sessionId, runId);
     const cancelled = ctx.cancelledRuns.delete(runId);
     ctx.runCancellations.delete(runId);
     ctx.ownerWaitMs.delete(runId);

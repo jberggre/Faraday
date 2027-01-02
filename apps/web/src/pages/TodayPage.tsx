@@ -1,11 +1,10 @@
 import type { BootstrapState } from "@faraday/protocol";
-import { answeringWith } from "../helperState.ts";
+import { answeringWith, helperSummary } from "../helperState.ts";
 import type { NotifyFn, Page } from "../types.ts";
 import { ApprovalCard } from "../ApprovalCard.tsx";
 import { Badge, Button, Card, EmptyState, Icon, SectionHeader, fmtDateTime, timeAgo } from "../ui.tsx";
 import { apiPost, apiPut } from "../api.ts";
 import { hasResults, useSetup } from "../setup/useSetup.ts";
-import { isConnectedHelper } from "../connections.ts";
 import { SuggestionsCard } from "../SuggestionsCard.tsx";
 
 export function TodayPage({
@@ -30,7 +29,7 @@ export function TodayPage({
   const todayMetrics = state.metrics.filter((m) => m.at >= todayStart);
   const todaySpend = todayMetrics.reduce((sum, m) => sum + m.costUsd, 0);
   const modelCalls = todayMetrics.filter((m) => m.kind === "model_call").length;
-  const recentSessions = state.sessions.slice(0, 6);
+  const recentSessions = state.sessions.filter((session) => !session.parentId).slice(0, 6);
   const setup = useSetup();
   // Existing users who never tested their models get a card here. It goes away when dismissed.
   const showModelsCard = setup.state !== null && !setup.state.firstRun && !setup.state.dismissed && !hasResults(setup.state);
@@ -99,7 +98,7 @@ export function TodayPage({
 
       <div className="fa-today-grid">
         <div className="fa-today-main">
-          <SuggestionsCard notify={notify} />
+          <SuggestionsCard notify={notify} openSession={openSession} />
           <Card
             title={
               <span className="fa-title-with-count">
@@ -228,8 +227,13 @@ export function TodayPage({
                 <span>{answeringWith(state.routes)}</span>
               </div>
               <div>
-                <span className="fa-kv-label">Connected helpers</span>
-                <span>{state.helpers.filter(isConnectedHelper).length} connected</span>
+                <span className="fa-kv-label">Helpers</span>
+                <span>
+                  {helperSummary(state.helpers)}{" "}
+                  <button type="button" className="fa-link-button" onClick={() => navigate("connect")}>
+                    See on Connect
+                  </button>
+                </span>
               </div>
               <div>
                 <span className="fa-kv-label">Data folder</span>

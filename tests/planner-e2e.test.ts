@@ -17,7 +17,7 @@ const NOW = "2026-12-20T12:00:00.000Z";
 const TWO_STEPS = JSON.stringify({
   steps: [
     { id: "s1", title: "Summarize this", kind: "research", dependsOn: [] },
-    { id: "s2", title: "Build a function", kind: "build", dependsOn: ["s1"] },
+    { id: "s2", title: "Build the sign-in function", kind: "build", dependsOn: ["s1"] },
   ],
 });
 

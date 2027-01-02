@@ -118,10 +118,12 @@ test("22: helper-settings gives subagents the model's own settings", async () =>
   assert.equal(on.options.temperature, 0.7);
 });
 
-test("23: subagent-trim shortens what a subagent has already read", async () => {
-  const size = (body: Body) => body.messages.reduce((sum, message) => sum + message.content.length, 0);
-  const off = subLast(await run([], [SUB, ...readAll], big, "go"));
-  const on = subLast(await run(["subagent-trim"], [SUB, ...readAll], big, "go"));
-  assert.ok(size(on) < size(off) * 0.8, `${size(on)} against ${size(off)}`);
-  assert.match(on.messages.at(-1)!.content, /\bd start/);
+test("23: a subagent shortens what it has already read, with or without subagent-trim", async () => {
+  const total = Object.values(big).join("").length;
+  for (const switches of [[], ["subagent-trim"]]) {
+    const last = subLast(await run(switches, [SUB, ...readAll], big, "go"));
+    const size = last.messages.reduce((sum, message) => sum + message.content.length, 0);
+    assert.ok(size < total * 0.8, `${size} against ${total} read`);
+    assert.match(last.messages.at(-1)!.content, /\bd start/);
+  }
 });

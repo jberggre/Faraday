@@ -9,6 +9,8 @@ export interface PictureBody {
   file?: string;
   error?: string;
   note?: string;
+  /** Made as part of something else, so it cannot be made again from this card. */
+  fixed?: boolean;
 }
 
 export interface PictureStatus {

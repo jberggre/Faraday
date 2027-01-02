@@ -1,6 +1,8 @@
 // Ready-made, tested shapes for 3D designs. A small local model draws a heart or a card slot badly from scratch, but
 // combines finished ones well. The code is added to every design, and tests/suggestions-pack.test.ts prints each example.
 
+import { PRODUCT_GUIDE, PRODUCT_NAMES, PRODUCT_SOURCE } from "./productShapes.ts";
+
 export type ProductKind = "bookmark" | "coaster" | "keychain" | "ornament" | "sign" | "tray" | "card holder" | "other";
 
 /** What sells and works in use, in mm: the longest side seen from above, and the height off the printer's plate. */
@@ -34,12 +36,14 @@ module loop(y, h = 3, x = 0) { translate([x, y + 2, 0]) linear_extrude(h) differ
 module tray(h = 15, floor = 2, wall = 2.4) { difference() { linear_extrude(h) children(); translate([0, 0, floor]) linear_extrude(h) offset(delta = -wall) children(); } }
 module card_holder(w = 80, d = 40, h = 30, slot = 4) { difference() { linear_extrude(h) rounded_rect(w, d, 4); translate([0, d * 0.08, h]) rotate([-12, 0, 0]) translate([-w, -slot / 2, -h * 0.6]) cube([2 * w, slot, h * 2]); } }
 module on_front(d, z, h = 1) { translate([0, 0.4 - d / 2, z]) rotate([90, 0, 0]) linear_extrude(h + 0.4) children(); }
-`;
+${PRODUCT_SOURCE}`;
 
 /** Names a design may use but not define again. */
-export const SHAPE_NAMES = ["heart", "star", "flower", "leaf", "shamrock", "egg", "pine_tree", "moon", "hexagon", "rounded_rect", "words", "outline", "body", "on_top", "hole_through", "loop", "tray", "card_holder", "on_front"];
+export const SHAPE_NAMES = [...PRODUCT_NAMES, "heart", "star", "flower", "leaf", "shamrock", "egg", "pine_tree", "moon", "hexagon", "rounded_rect", "words", "outline", "body", "on_top", "hole_through", "loop", "tray", "card_holder", "on_front"];
 
-export const SHAPES_GUIDE = `These modules are already there and tested. Use them, and do not define them again.
+export const SHAPES_GUIDE = `${PRODUCT_GUIDE}
+
+These modules are already there and tested. Use them, and do not define them again.
 Flat outlines, all centered at 0, 0 and upright (their top is toward +y), w = width in mm:
 - heart(w), star(w, points), flower(w, petals), leaf(w), shamrock(w), egg(w), pine_tree(w), moon(w), hexagon(w), rounded_rect(w, d, r), words("TEXT", size)
 - outline(line) shape; keeps only a line of that width along the inside edge of the shape
@@ -60,6 +64,16 @@ export interface Example {
 }
 
 export const EXAMPLES: Example[] = [
+  { name: "Shamrock ornament", kind: "ornament", colors: 2, source: `module color1() { medallion(70, 3) circle(d = 70, $fn = 72); }
+module color2() { relief(3, 1, 5) { circle(d = 70, $fn = 72); shamrock(44); } }` },
+  { name: "Flower coaster", kind: "coaster", colors: 2, source: `module color1() { body(4) circle(d = 95, $fn = 96); }
+module color2() { rim(4, 1, 2.6) circle(d = 95, $fn = 96); relief(4, 1, 7) { circle(d = 95, $fn = 96); translate([0, 8]) flower(44, 6); translate([0, -26]) fit_words("BLOOM", 56, 11); } }` },
+  { name: "Goat sign", kind: "sign", colors: 2, source: `module color1() { body(4) rounded_rect(100, 130, 10); }
+module color2() { rim(4, 1, 2.6) rounded_rect(100, 130, 10); relief(4, 1, 7) { rounded_rect(100, 130, 10); translate([0, 14]) goat_head(72); translate([0, -44]) fit_words("WELCOME", 78, 13); } }` },
+  { name: "Bunny ornament", kind: "ornament", colors: 2, source: `module color1() { medallion(80, 3) egg(74); }
+module color2() { relief(3, 1, 5) { egg(74); bunny(50); } }` },
+  { name: "Flower tea light holder", kind: "other", colors: 2, source: `module color1() { tealight_holder(18) flower(100, 6); }
+module color2() { rim(18, 1, 2) flower(100, 6); }` },
   { name: "Heart coaster", kind: "coaster", colors: 2, source: `module color1() { body(4) hexagon(100); }
 module color2() { on_top(4, 1) { translate([0, -2]) heart(52); outline(2.4) hexagon(94); } }` },
   { name: "Heart bookmark", kind: "bookmark", colors: 2, source: `module color1() { difference() { body(1.4) rounded_rect(32, 130, 6); hole_through(1.4) translate([0, 42]) heart(20); } }

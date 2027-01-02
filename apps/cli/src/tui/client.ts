@@ -12,13 +12,15 @@ import type {
   BootstrapState,
   CheckRecord,
   FaradayEvent,
+  ModelTarget,
   OwnerQuestion,
+  ResourceView,
   RouteName,
   RunMode,
   RunRecord,
   SessionRecord,
 } from "@faraday/protocol";
-import { FaradayService, defaultDataDir, defaultWorkDir } from "@faraday/kernel";
+import { FaradayService, chatLimits, defaultDataDir, defaultWorkDir, listResources } from "@faraday/kernel";
 
 export interface SessionDetail {
   session: SessionRecord;
@@ -28,6 +30,8 @@ export interface SessionDetail {
   checks: CheckRecord[];
   approvals: Approval[];
   questions: OwnerQuestion[];
+  staysLocal?: boolean;
+  appsBarred?: string;
 }
 
 export interface SendMessageInput {
@@ -38,6 +42,11 @@ export interface SendMessageInput {
   confirmFull?: string;
 }
 
+export interface ChatLimits {
+  staysLocal?: boolean;
+  appsBarred?: string;
+}
+
 export interface ConsoleBackend {
   bootstrap(): Promise<BootstrapState>;
   addWorkspace(path: string, name?: string): Promise<{ id: string; name: string; path: string }>;
@@ -46,6 +55,8 @@ export interface ConsoleBackend {
   createSession(workspaceId: string, title?: string): Promise<SessionRecord>;
   sendMessage(sessionId: string, input: SendMessageInput): Promise<{ runId: string; sessionId: string }>;
   decideApproval(id: string, decision: ApprovalDecision): Promise<void>;
+  resources(): Promise<ResourceView[]>;
+  setTarget(sessionId: string, target: ModelTarget): Promise<void>;
   answerQuestion(id: string, answer: string): Promise<void>;
   cancelRun(runId: string): Promise<void>;
   /** Hands a running job a further message, read before its next step. */
@@ -96,6 +107,14 @@ export class HttpBackend implements ConsoleBackend {
 
   sendMessage(sessionId: string, input: SendMessageInput): Promise<{ runId: string; sessionId: string }> {
     return this.request(`/sessions/${sessionId}/messages`, { method: "POST", body: JSON.stringify(input) });
+  }
+
+  resources(): Promise<ResourceView[]> {
+    return this.request<ResourceView[]>("/resources");
+  }
+
+  async setTarget(sessionId: string, target: ModelTarget): Promise<void> {
+    await this.request(`/sessions/${sessionId}/target`, { method: "PUT", body: JSON.stringify(target) });
   }
 
   async decideApproval(id: string, decision: ApprovalDecision): Promise<void> {
@@ -201,6 +220,7 @@ export class ServiceBackend implements ConsoleBackend {
       checks: this.service.store.listChecks(session.id),
       approvals: this.service.store.listApprovals(undefined, 100).filter((a) => a.sessionId === session.id),
       questions: this.service.store.listQuestions(100).filter((q) => q.sessionId === session.id),
+      ...chatLimits(this.service, session.id),
     };
   }
 
@@ -220,6 +240,14 @@ export class ServiceBackend implements ConsoleBackend {
       confirmFull: input.confirmFull,
       route: input.route,
     });
+  }
+
+  resources(): Promise<ResourceView[]> {
+    return listResources(this.service, new Date().toISOString());
+  }
+
+  async setTarget(sessionId: string, target: ModelTarget): Promise<void> {
+    this.service.sessions.setTarget(sessionId, target);
   }
 
   async decideApproval(id: string, decision: ApprovalDecision): Promise<void> {

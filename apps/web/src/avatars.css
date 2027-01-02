@@ -1,7 +1,6 @@
-/* The sidebar logo: a still eye in a box fitted to the sphere so the text column never truncates. */
-.fa-brand-mark.fa-orb-small {
-  width: 56px;
-  height: 44px;
-  padding: 0;
-  margin: 2px;
-}
+/* The eye logo. Colours are the command line's. */
+.fa-brand-mark { align-items: center; margin: 2px 0; }
+.fa-eye { display: block; max-width: 100%; }
+.fa-landing-mark .fa-eye { margin: 0 auto; }
+.fa-face { display: block; border-radius: 22%; object-fit: cover; }
+.fa-landing-mark .fa-face { margin: 0 auto; }

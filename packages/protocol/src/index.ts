@@ -23,6 +23,9 @@ export const DEFAULT_ACCESS_BY_DEPTH: Record<Depth, AccessMode> = {
 
 export const FULL_ACCESS_PHRASE = "I allow full access";
 
+/** What a model is told when a question got no answer: at a timeout, or when nobody is there to ask. Silence is never a yes. */
+export const NOBODY_ANSWERED = "Nobody answered this question. This is not approval. Do not take the step that needed a yes. Carry on with what does not need it, and say at the end what was left out.";
+
 export function defaultAccessForDepth(depth: Depth): AccessMode {
   return DEFAULT_ACCESS_BY_DEPTH[depth] ?? "ask";
 }
@@ -213,6 +216,8 @@ export interface Workspace {
   path: string;
   isGit: boolean;
   private: boolean;
+  /** This project's own choice. Missing: it follows the main hands-off switch. */
+  handsOff?: boolean;
   createdAt: number;
 }
 
@@ -223,6 +228,32 @@ export interface SessionRecord {
   createdAt: number;
   updatedAt: number;
   lastMessage?: string;
+  /** The provider and model the owner picked for this chat. Left out: Faraday chooses. */
+  target?: ModelTarget;
+  /** The chat whose plan made this one. */
+  parentId?: string;
+}
+
+/** A picked provider and model. "ollama" is this computer. */
+export interface PickedTarget {
+  provider: string;
+  model: string;
+}
+export type ModelTarget = { provider: "auto" } | PickedTarget;
+
+/** Something that can answer a chat, as the picker shows it. */
+export interface ResourceView {
+  id: string;
+  label: string;
+  runs: "here" | "online";
+  type: "model" | "agent";
+  sharedWith?: "graphics-card";
+  state: "ready" | "sign-in" | "limited" | "not-set-up" | "cannot-run";
+  why?: string;
+  resetAt?: string;
+  /** The share of its allowance left, 0..1, or null when nobody said. */
+  left: number | null;
+  models: { id: string; label: string }[];
 }
 
 export type RunStatus =
@@ -341,6 +372,14 @@ export interface SkillRecord {
 export type RunnerKind = "mission" | "loop";
 export type RunnerStatus = "idle" | "running" | "paused" | "waiting" | "done" | "failed" | "stopped";
 
+export interface Goal {
+  id: string;
+  text: string;
+  done: boolean;
+  createdAt: number;
+  doneAt?: number;
+}
+
 export interface RunnerRecord {
   id: string;
   kind: RunnerKind;
@@ -375,6 +414,10 @@ export interface RunnerRecord {
   finishedAt?: number;
   nextCheckinAt?: number;
   lastCheckinAt?: number;
+  /** Works only between these local times, as "22:00-07:00". */
+  hours?: string;
+  /** Set while a running mission waits (allowance or hours): when the wait began. It wakes at nextRunAt. */
+  waitingFrom?: number;
 }
 
 export type LaneStatus = "queued" | "running" | "done" | "failed" | "cancelled" | "merged" | "rejected";
@@ -607,6 +650,8 @@ export interface HelperInfo {
   blockedReason?: string;
   reviewGuard?: "flags" | "copy";
   canDelegate?: boolean;
+  /** Why Faraday never starts it, in plain words, even when its test passes. Unset when it can. */
+  cannotRun?: string;
   reviewProof: Passport;
   status: "available" | "unavailable" | "experimental";
   note: string;
@@ -730,6 +775,83 @@ export interface AgentRole {
   maxSteps: number;
   escalation: string;
   jobs: string[];
+  team?: "coding" | "everyday";
+  /** "faraday" means no model does this card's work. Missing means "model". */
+  runBy?: "model" | "faraday";
+  /** The owner's list of models for this card, in order. Missing means the starting list. */
+  cascade?: RoleTarget[];
+  /** Tries a model on this computer gets before the next line. Missing means 2. */
+  localTries?: 1 | 2 | 3;
+  /** When every line has failed. A usage limit is waited for instead. Missing means "pass-up". */
+  whenUsedUp?: "pass-up" | "ask";
+}
+
+/** One line of a card. Level 1 is for everyday jobs, 2 strong, 3 best. */
+export interface RoleTarget {
+  provider: string;
+  model: string;
+  level: 1 | 2 | 3;
+}
+
+/** What may be used without asking, and how much of an allowance is held back. */
+export interface AutoPolicy {
+  /** The main hands-off switch: every project that has no choice of its own. */
+  handsOffAll?: boolean;
+  allowed: string[];
+  reserve: number;
+  runsPer5h: number;
+}
+
+/** What the Connect page shows about running without asking. */
+export interface AutoView {
+  policy: AutoPolicy;
+  providers: Array<{ id: string; label: string; allowed: boolean; allowances: Array<{ pace: PaceView["pace"]; words: string; left: number | null }> }>;
+  projects: Array<{ id: string; name: string; handsOff: boolean; private: boolean }>;
+}
+
+/** How fast a subscription is being used: the card says it in words. */
+export interface PaceView {
+  pace: "save" | "fast" | "steady" | "spare" | "unknown";
+  /** The reset of the window that decides, when the provider gave one. */
+  resetAt: string | null;
+}
+
+/** A model the suggested list names that is not on a card. */
+export interface FleetSuggestion extends RoleTarget {
+  /** free: nothing to pay; plan: a subscription; units: Colab units; key: paid by use. */
+  cost: "free" | "plan" | "units" | "key";
+  note: string;
+  /** Why it can't be added yet. Missing means it can be. */
+  why?: string;
+}
+
+/** What the Fleet page shows for one position that uses a model. */
+export interface FleetCardView {
+  id: string;
+  /** False while the card follows the starting list. */
+  edited: boolean;
+  lines: RoleTarget[];
+  starter: RoleTarget[];
+  localTries: 1 | 2 | 3;
+  whenUsedUp: "pass-up" | "ask";
+  /** By "provider/model", for subscriptions only. */
+  paces: Record<string, PaceView>;
+  /** What can be added: connected, and able to do this position's work. */
+  addable: Array<{ provider: string; label: string; models: Array<{ id: string; label: string }> }>;
+  suggestions: FleetSuggestion[];
+}
+
+export interface FleetView {
+  cards: FleetCardView[];
+  resources: ResourceView[];
+  /** What "@main" stands for. */
+  mainModel: string;
+  /** Providers that cost money each time they are used. */
+  paid: string[];
+  /** When the suggestions were last checked. */
+  suggestedAsOf: string;
+  /** The check command each project declares, or null. */
+  checks: Array<{ project: string; command: string | null }>;
 }
 
 export interface UserPreferences {
@@ -743,6 +865,8 @@ export interface UserPreferences {
 }
 
 export interface FarConfig {
+  /** The owner's own settings for what runs without asking. A fresh install allows no provider. */
+  auto: AutoPolicy;
   identity: { name: string; depth: Depth };
   privacy: { checks: boolean; privateProjects: string[]; keywords: string[]; notice?: string; /** The kept name of a damaged faraday.json. While set, every project is private. */ damaged?: string };
   defaults: { access: AccessMode; route: RouteName; mode: RunMode };
@@ -933,6 +1057,8 @@ export interface RunRequest {
   attachments?: string[];
   /** The owner typed this text, so a leading /command in it is carried out. Never set for text from anywhere else. */
   commands?: boolean;
+  /** For this message only, in place of the chat's own target. */
+  target?: ModelTarget;
 }
 
 export type AttachmentKind = "text" | "pdf" | "doc" | "image";
@@ -1383,4 +1509,30 @@ export interface ModelProfile {
   replyTimeoutMs?: number;
   /** Speed changes turned on for this model, after measuring. None by default. */
   speed?: string[];
+}
+
+const BUILD_VERB = /^(?:(?:please|and|then|also)[, ]+)*(add|build|make|create|write|implement|fix|remove|delete|update|change|rename|refactor|move|replace|set up|support|show)\b/i;
+
+/** Two or more separate results asked for: a list, or two sentences that each start with a build verb. */
+export function needsSplit(prompt: string): boolean {
+  const lines = prompt.split("\n");
+  if (lines.filter((line) => /^\s*(?:[-*•]|\d+[.)])\s+\S/.test(line)).length >= 2) return true;
+  return prompt.split(/(?<=[.!?;])\s+|\n+/).filter((sentence) => BUILD_VERB.test(sentence.trim())).length >= 2;
+}
+
+/** A folder holding a file of this name is one of Faraday's own test copies. The file scan leaves it alone. */
+export const TEST_COPY_MARK = ".faraday-test-copy";
+
+const JOB_START = /^(?:(?:please|and|then|also|can you|could you|would you)[, ]+)*(add|build|make|create|write|implement|fix|remove|delete|update|change|rename|refactor|replace|set up|research|find|search|look up|look into|generate|design|draft|prepare|plan|organi[sz]e|summari[sz]e|download|compare|analy[sz]e)\b/i;
+
+/** Typed text that may be a job for Faraday and not words for another person. When it is, the owner is asked. */
+export function readsLikeJob(text: string): boolean {
+  return needsSplit(text) || text.split(/(?<=[.!?;])\s+|\n+/).some((sentence) => JOB_START.test(sentence.trim()));
+}
+
+/** One provider a plan step can be given to, with its own models. */
+export interface StepChoice {
+  id: string;
+  label: string;
+  models: { id: string; label: string }[];
 }

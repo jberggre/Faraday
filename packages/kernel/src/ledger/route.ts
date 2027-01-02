@@ -3,6 +3,7 @@
 import type { StepKind, Units } from "@faraday/protocol";
 import { nextReset, remainingFraction } from "./windowMath.ts";
 import { score, urgency, type WindowState } from "./score.ts";
+import { canDo, knownProvider } from "./abilities.ts";
 import type { PoolKind, RoutingConfig } from "./routingConfigTypes.ts";
 
 export type RouteStep = { kind: StepKind; private: boolean; estUnits: Units; estDurationMs: number };
@@ -12,6 +13,8 @@ export type Candidate = {
   model: string;
   automatable: boolean;
   pools: Array<{ kind: PoolKind; windows: WindowState[] }>;
+  /** Set while the provider is out after a limit or a failed sign-in. */
+  blockedUntil?: string | null;
 };
 
 export type RouteResult =
@@ -23,25 +26,28 @@ const COST_RANK: Record<PoolKind, number> = { free: 0, subscription: 1, metered:
 /**
  * One window can take this step. Headroom is what is left after the owner reserve.
  * The step's estimate is compared in the window's own unit.
- * A window that resets before the step's estimated duration ends gives no usable headroom.
+ * A window that resets before the step's estimated duration ends gives no usable headroom, unless it is a
+ * subscription's: there the step carries on in the new window, and what is left now would otherwise be lost.
  */
-function windowTakes(w: WindowState, step: RouteStep, now: string): boolean {
+function windowTakes(w: WindowState, kind: PoolKind, step: RouteStep, now: string): boolean {
   const avail = w.limit * (1 - w.ownerReserve) - w.used;
   if (!(avail > 0)) return false;
   const { requests, tokensIn, tokensOut, usd } = step.estUnits;
   const need = w.unit === "tokens_in" ? tokensIn : w.unit === "tokens_out" ? tokensOut : w.unit === "usd" ? usd : requests;
   if (need > avail) return false;
-  const reset = nextReset(w.anchor, now);
+  const reset = kind === "subscription" ? null : nextReset(w.anchor, now);
   if (reset !== null && Date.parse(reset) <= Date.parse(now) + step.estDurationMs) return false;
   return true;
 }
 
 function eligible(step: RouteStep, c: Candidate, cfg: RoutingConfig, now: string): boolean {
   if (!c.automatable) return false;
+  if (c.blockedUntil && Date.parse(c.blockedUntil) > Date.parse(now)) return false;
   if (c.pools.length === 0) return false;
+  if (knownProvider(c.providerId) && !canDo(c.providerId, step.kind)) return false;
   if (cfg.fit(step.kind, c.providerId) < cfg.floor(step.kind)) return false;
   // An event draws on every pool the candidate belongs to, so every window must take the step.
-  return c.pools.every((p) => p.windows.every((w) => windowTakes(w, step, now)));
+  return c.pools.every((p) => p.windows.every((w) => windowTakes(w, p.kind, step, now)));
 }
 
 /** Most expensive pool kind the candidate draws on: a metered pool sets the cost. */

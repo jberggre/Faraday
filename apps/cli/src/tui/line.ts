@@ -2,7 +2,7 @@
 
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
-import { FULL_ACCESS_PHRASE, RUN_MODES, ROUTES, ACCESS_MODES, resolveRunDefaults } from "@faraday/protocol";
+import { FULL_ACCESS_PHRASE, NOBODY_ANSWERED, RUN_MODES, ROUTES, ACCESS_MODES, resolveRunDefaults } from "@faraday/protocol";
 import type { AccessMode, ApprovalDecision, RouteName, RunMode } from "@faraday/protocol";
 import { createBackend, folderPath } from "./client.ts";
 import type { ConsoleBackend } from "./client.ts";
@@ -105,7 +105,7 @@ export async function runLineRepl(flags: ConsoleFlags): Promise<void> {
         const pendingQuestion = detail.questions.find((q) => q.status === "pending");
         if (pendingQuestion) {
           console.log(cleanText(`\n[question] ${pendingQuestion.question}${pendingQuestion.options?.length ? `\n  options: ${pendingQuestion.options.join(" | ")}` : ""}`));
-          const answer = (tty ? (await lines.answer("Answer: "))?.trim() : "") || "Proceed with your best judgement.";
+          const answer = (tty ? (await lines.answer("Answer: "))?.trim() : "") || NOBODY_ANSWERED;
           await backend.answerQuestion(pendingQuestion.id, answer).catch(() => {});
           continue;
         }

@@ -2,7 +2,7 @@
 // It never reads or writes `PRAGMA user_version`: the store.ts split migrations own that.
 import type { DatabaseSync } from "node:sqlite";
 
-export const LEDGER_VERSION = 6;
+export const LEDGER_VERSION = 10;
 const FIRST_LEDGER_VERSION = 1;
 
 // Version 2: proposed fit changes. Only applyFitUpdate (routingConfig.ts) moves a fit.
@@ -56,6 +56,40 @@ const LEDGER_V6_TABLES = `
 CREATE TABLE IF NOT EXISTS routing_plan_last_run (
   plan_id TEXT PRIMARY KEY REFERENCES routing_plan(id),
   json TEXT NOT NULL
+);
+`;
+
+// Version 7: providers that are out until a time, after a limit or a failed sign-in.
+const LEDGER_V7_TABLES = `
+CREATE TABLE IF NOT EXISTS provider_block (
+  provider TEXT PRIMARY KEY,
+  until TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('limit', 'sign-in'))
+);
+`;
+
+// Version 8: Antigravity runs on the owner's own plan, so its pool was wrongly marked free.
+const LEDGER_V8_CHANGES = `UPDATE pool SET kind = 'subscription' WHERE id = 'pool-agy-free' AND kind = 'free';`;
+
+// Version 9: what had been used each time a window ran out, to estimate it when no provider says.
+const LEDGER_V9_TABLES = `
+CREATE TABLE IF NOT EXISTS limit_hit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  win TEXT NOT NULL CHECK (win IN ('5h', 'week')),
+  tokens REAL NOT NULL CHECK (tokens > 0),
+  at TEXT NOT NULL
+);
+`;
+
+// Version 10: how each model did at each kind of work, so one that keeps failing is passed over for a while.
+const LEDGER_V10_TABLES = `
+CREATE TABLE IF NOT EXISTS role_outcome (
+  kind TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  model TEXT NOT NULL,
+  ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+  at TEXT NOT NULL
 );
 `;
 
@@ -134,6 +168,26 @@ CREATE TABLE IF NOT EXISTS reservation (
   PRIMARY KEY (run_id, step_id, pool_id)
 );
 
+-- What each provider last said is left of each allowance window.
+CREATE TABLE IF NOT EXISTS helper_gauge (
+  provider TEXT NOT NULL,
+  grp TEXT NOT NULL,
+  win TEXT NOT NULL CHECK (win IN ('5h', 'week', 'month')),
+  remaining REAL,
+  reset_at TEXT,
+  length_ms INTEGER NOT NULL,
+  read_at TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('reported', 'estimated', 'unknown')),
+  overage TEXT NOT NULL CHECK (overage IN ('off', 'on', 'unknown')),
+  PRIMARY KEY (provider, grp, win)
+);
+
+-- When a helper was last asked for its allowance, whether or not it answered.
+CREATE TABLE IF NOT EXISTS helper_asked (
+  provider TEXT PRIMARY KEY,
+  at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS routing_config (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -173,5 +227,21 @@ export function migrateLedger(db: DatabaseSync): void {
   if (stored.version < 6) {
     db.exec(LEDGER_V6_TABLES);
     db.prepare("UPDATE ledger_meta SET version = ?").run(6);
+  }
+  if (stored.version < 7) {
+    db.exec(LEDGER_V7_TABLES);
+    db.prepare("UPDATE ledger_meta SET version = ?").run(7);
+  }
+  if (stored.version < 8) {
+    db.exec(LEDGER_V8_CHANGES);
+    db.prepare("UPDATE ledger_meta SET version = ?").run(8);
+  }
+  if (stored.version < 9) {
+    db.exec(LEDGER_V9_TABLES);
+    db.prepare("UPDATE ledger_meta SET version = ?").run(9);
+  }
+  if (stored.version < 10) {
+    db.exec(LEDGER_V10_TABLES);
+    db.prepare("UPDATE ledger_meta SET version = ?").run(10);
   }
 }

@@ -26,16 +26,29 @@ export interface HelperAdapter {
   timeoutMs: number;
   envAllow?: string[];
   reviewGuard: "flags" | "copy";
-  reviewArgs: (prompt: string) => string[];
-  buildArgs: (prompt: string) => string[];
+  reviewArgs: (prompt: string, model?: string) => string[];
+  buildArgs: (prompt: string, model?: string) => string[];
   installHint?: string;
 }
+
+const withModel = (model?: string): string[] => (model ? ["--model", model] : []);
+/** agy's documented per-run override of its settings.json, never saved: no paid AI credits once a plan's quota is used up. */
+const AGY_NO_CREDITS = ["--settings", JSON.stringify({ useG1Credits: false })];
+/** "auto" is Faraday's name for the program's own choice, so nothing is named. */
+const picked = (model?: string): string[] => withModel(model === "auto" ? undefined : model);
+/** The secret id of the owner's GitHub token for Copilot. Only Copilot's own run is given it. */
+export const COPILOT_TOKEN_ID = "copilot-github-token";
+// --secret-env-vars keeps the token out of Copilot's shell and MCP servers, and masks it in what it prints.
+const copilotArgs = (prompt: string, model?: string): string[] => ["-p", prompt, "--output-format", "json", "--no-ask-user", "--trust-folder", "--secret-env-vars=COPILOT_GITHUB_TOKEN", ...picked(model)];
+/** OpenCode's own default is a local model, so one is always named. runHelperTask checks that it costs nothing. */
+const opencodeArgs = (agent: string, prompt: string, model?: string): string[] => ["run", "--pure", "--format", "json", "--model", model?.startsWith("opencode/") ? model : "opencode/big-pickle", "--agent", agent, prompt];
+const codexArgs = (sandbox: string, prompt: string, model?: string): string[] => ["exec", "--json", "--sandbox", sandbox, "--skip-git-repo-check", "--config", 'approval_policy="never"', ...picked(model), prompt];
 
 const REVIEW_RULES =
   "You are reviewing a disposable copy of a workspace. Do not edit, create or delete files, and do not run commands that change files. Report concrete findings with file paths and line numbers.";
 
 const BUILD_RULES =
-  "You are working in a disposable copy of a workspace. Make the requested change. Do not commit, push, or use sudo.";
+  "You are working in a disposable copy of a workspace. Make the requested change. Do not commit, push, or use sudo. Put test copies, builds and scratch files under $TMPDIR, never in the workspace.";
 
 const PLAN_RULES =
   "You are drafting a plan for a disposable copy of a workspace. Do not edit, create or delete files, and do not run commands that change files. Return a short ordered plan with file paths.";
@@ -62,12 +75,15 @@ export const HELPER_ADAPTERS: HelperAdapter[] = [
     note: "Claude Code run without its window. Review uses plan mode with editing and shell commands turned off; build runs in a throwaway copy and applies text changes with checkpoints.",
     timeoutMs: 300_000,
     reviewGuard: "flags",
-    reviewArgs: (prompt) => [
+    reviewArgs: (prompt, model) => [
       "-p",
       prompt,
       "--output-format",
-      "text",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
       "--no-session-persistence",
+      ...withModel(model),
       "--permission-mode",
       "plan",
       "--disallowedTools",
@@ -77,12 +93,15 @@ export const HELPER_ADAPTERS: HelperAdapter[] = [
       "NotebookEdit",
       "Bash",
     ],
-    buildArgs: (prompt) => [
+    buildArgs: (prompt, model) => [
       "-p",
       prompt,
       "--output-format",
-      "text",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
       "--no-session-persistence",
+      ...withModel(model),
       "--permission-mode",
       "acceptEdits",
       "--allowedTools",
@@ -111,8 +130,8 @@ export const HELPER_ADAPTERS: HelperAdapter[] = [
     note: "Antigravity CLI. Review runs in a disposable copy with plan mode and sandbox; build runs in a copy and applies text changes with checkpoints.",
     timeoutMs: 300_000,
     reviewGuard: "copy",
-    reviewArgs: (prompt) => ["-p", prompt, "--mode", "plan", "--output-format", "text", "--sandbox"],
-    buildArgs: (prompt) => ["-p", prompt, "--mode", "accept-edits", "--output-format", "text"],
+    reviewArgs: (prompt, model) => ["-p", prompt, "--mode", "plan", "--output-format", "stream-json", "--sandbox", ...AGY_NO_CREDITS, ...withModel(model)],
+    buildArgs: (prompt, model) => ["-p", prompt, "--mode", "accept-edits", "--output-format", "stream-json", ...AGY_NO_CREDITS, ...withModel(model)],
     installHint: "Install Antigravity CLI and sign in once in a terminal.",
   },
   {
@@ -121,26 +140,15 @@ export const HELPER_ADAPTERS: HelperAdapter[] = [
     command: "copilot",
     kind: "cli",
     family: "github",
-    jobFit: ["build", "review"],
+    jobFit: ["build", "review", "research"],
     strengths: ["implement", "review"],
     readOnly: false,
     note: "GitHub Copilot CLI. Review denies write and shell tools; build runs in a disposable copy with git commit, push and sudo denied.",
     timeoutMs: 300_000,
     reviewGuard: "flags",
-    reviewArgs: (prompt) => [
-      "-p",
-      prompt,
-      "-s",
-      "--no-ask-user",
-      "--trust-folder",
-      "--deny-tool=write,shell",
-    ],
-    buildArgs: (prompt) => [
-      "-p",
-      prompt,
-      "-s",
-      "--no-ask-user",
-      "--trust-folder",
+    reviewArgs: (prompt, model) => [...copilotArgs(prompt, model), "--deny-tool=write,shell"],
+    buildArgs: (prompt, model) => [
+      ...copilotArgs(prompt, model),
       "--allow-tool=write,shell(python:*),shell(python3:*),shell(pytest:*),shell(ruff:*),shell(node:*),shell(npm:*)",
       "--deny-tool=shell(git commit),shell(git push),shell(sudo:*)",
     ],
@@ -152,14 +160,14 @@ export const HELPER_ADAPTERS: HelperAdapter[] = [
     command: "opencode",
     kind: "cli",
     family: "opencode",
-    jobFit: ["build", "review"],
+    jobFit: ["build", "review", "research"],
     strengths: ["implement", "mechanical"],
     readOnly: false,
     note: "OpenCode headless run. It can edit files, so every run uses a disposable copy; review requires no file changes.",
     timeoutMs: 300_000,
     reviewGuard: "copy",
-    reviewArgs: (prompt) => ["run", "--pure", "--agent", "plan", prompt],
-    buildArgs: (prompt) => ["run", "--pure", "--agent", "build", prompt],
+    reviewArgs: (prompt, model) => opencodeArgs("plan", prompt, model),
+    buildArgs: (prompt, model) => opencodeArgs("build", prompt, model),
     installHint: "Install OpenCode and sign in once in a terminal.",
   },
   {
@@ -201,15 +209,15 @@ export const HELPER_ADAPTERS: HelperAdapter[] = [
     command: "codex",
     kind: "cli",
     family: "openai",
-    jobFit: ["build", "review"],
+    jobFit: ["build", "review", "research"],
     strengths: ["implement", "review"],
     readOnly: false,
     note: "OpenAI Codex CLI adapter. Its check must pass before use.",
     timeoutMs: 300_000,
-    envAllow: ["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+    // No API key: it runs on the owner's ChatGPT plan only.
     reviewGuard: "copy",
-    reviewArgs: (prompt) => ["exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt],
-    buildArgs: (prompt) => ["exec", "--sandbox", "workspace-write", "--skip-git-repo-check", prompt],
+    reviewArgs: (prompt, model) => codexArgs("read-only", prompt, model),
+    buildArgs: (prompt, model) => codexArgs("workspace-write", prompt, model),
     installHint: "Install the OpenAI Codex CLI and sign in once in a terminal.",
   },
   {

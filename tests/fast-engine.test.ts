@@ -100,6 +100,64 @@ test("without enough free memory on the card it does not even try", async (t) =>
   assert.ok(events.some((e) => /6000 MB free and it needs 13000/.test(String(e.data.text))));
 });
 
+/** A card whose free memory the test sets, and a clock it can move ahead. */
+function squeezable(t: { after: (fn: () => unknown) => void }) {
+  const tmp = tempDir();
+  const real = Date.now;
+  t.after(() => { Date.now = real; tmp.cleanup(); });
+  const smi = join(tmp.dir, "smi");
+  const free = (mib: number): void => { writeFileSync(smi, `#!/bin/sh\necho ${mib}\n`); chmodSync(smi, 0o755); };
+  let ahead = 0;
+  Date.now = () => real() + ahead;
+  return { smi, free, later: (ms: number) => { ahead += ms; } };
+}
+
+const hi = () => ({ text: "Hi." });
+const switches = (events: Array<{ data: Record<string, unknown> }>) => events.filter((e) => /faster engine can't be used now/.test(String(e.data.text))).length;
+
+test("after a brief squeeze the faster engine is back on a later request, not ten minutes later", async (t) => {
+  const card = squeezable(t);
+  const { run } = await twoEngines(t);
+  process.env.FARADAY_NVIDIA_SMI = card.smi;
+  card.free(6000);
+  assert.deepEqual((await run(hi)).engines, ["ollama"]);
+  card.free(20_000);
+  assert.deepEqual((await run(hi)).engines, ["ollama"], "a short cool-off first");
+  card.later(FAST_ENGINE_TIMINGS.coolMs + 1000);
+  assert.deepEqual((await run(hi)).engines, ["swap"]);
+});
+
+test("while memory stays short, looking again changes nothing", async (t) => {
+  const card = squeezable(t);
+  const two = await twoEngines(t);
+  process.env.FARADAY_NVIDIA_SMI = card.smi;
+  card.free(6000);
+  await two.run(hi);
+  const unloads = two.card.unloads.length;
+  for (let i = 0; i < 3; i++) {
+    card.later(FAST_ENGINE_TIMINGS.coolMs + 1000);
+    const { engines, events } = await two.run(hi);
+    assert.deepEqual(engines, ["ollama"]);
+    assert.equal(switches(events), 0);
+  }
+  assert.equal(two.card.unloads.length, unloads, "Ollama keeps its model");
+});
+
+test("when it looked like there was room and there was not, the next try waits longer", async (t) => {
+  const card = squeezable(t);
+  const two = await twoEngines(t);
+  process.env.FARADAY_NVIDIA_SMI = card.smi;
+  // With what Ollama would give back this seems to be enough, and then it is not.
+  card.free(12_500);
+  assert.equal(switches((await two.run(hi)).events), 1);
+  card.later(FAST_ENGINE_TIMINGS.coolMs + 1000);
+  assert.equal(switches((await two.run(hi)).events), 1, "tried once more");
+  card.later(FAST_ENGINE_TIMINGS.coolMs + 1000);
+  assert.equal(switches((await two.run(hi)).events), 0, "now it waits twice as long");
+  card.later(FAST_ENGINE_TIMINGS.coolMs);
+  assert.equal(switches((await two.run(hi)).events), 1);
+});
+
 test("the helper's model, the picture check and the main model take turns, also when they come at once", async (t) => {
   const { service, card, answerWith, workspace, ollamaUrl, seen } = await twoEngines(t);
   answerWith(() => ({ text: "Hi.", wait: 30 }));

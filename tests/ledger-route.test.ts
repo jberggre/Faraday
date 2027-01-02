@@ -136,7 +136,8 @@ test("a window that resets before the step's estimated duration ends gives no us
     anchor: { kind: "fixed", start: "2026-12-20T13:00:00.000Z", resetAt: "2026-12-20T14:02:00.000Z" },
     ownerReserve: 0,
   };
-  const pool = (): Candidate => cand("fixed", [{ kind: "subscription", windows: [resetsMidStep] }]);
+  // A subscription's work carries on in the new window; see ledger-pace.test.ts.
+  const pool = (): Candidate => cand("fixed", [{ kind: "free", windows: [resetsMidStep] }]);
   const other = cand("other", [{ kind: "subscription", windows: [] }]);
   const longStep = route(
     { ...RESEARCH, estDurationMs: 5 * 60_000 },

@@ -1,5 +1,6 @@
 // Puts a chat's attached files into one run's context: the new message's files, and those of earlier messages.
 
+import type { AttachmentRef } from "@faraday/protocol";
 import { refsOf, renderAttachments } from "./attachments.ts";
 import { historyFromEvents, type HistoryItem } from "./context.ts";
 import type { ModelAdapter, ModelMessage } from "./models.ts";
@@ -15,7 +16,7 @@ export interface AttachedContext {
 
 type Events = Parameters<typeof historyFromEvents>[0];
 
-export async function attachedContext(dataDir: string, adapter: ModelAdapter, window: number, priorEvents: Events, runEvents: Events): Promise<AttachedContext> {
+export async function attachedContext(dataDir: string, adapter: ModelAdapter, window: number, priorEvents: Events, runEvents: Events, describe?: (refs: AttachmentRef[]) => Promise<void>): Promise<AttachedContext> {
   const prior = historyFromEvents(priorEvents);
   const current = runEvents.filter((event) => event.type === "turn.started").flatMap((event) => refsOf(event.data));
   const carried = prior.filter((item) => item.data);
@@ -24,6 +25,8 @@ export async function attachedContext(dataDir: string, adapter: ModelAdapter, wi
 
   const pictures = [current, ...earlier].some((refs) => refs.some((ref) => ref.kind === "image"));
   const canSee = pictures && (await adapter.seesImages?.()) === true;
+  // A model that cannot see gets the new pictures described first.
+  if (pictures && !canSee && current.some((ref) => ref.kind === "image")) await describe?.(current);
   const rendered = renderAttachments(dataDir, earlier, current, { window, canSee, model: adapter.model });
   const report = [...rendered.current.report];
   rendered.earlier.forEach((turn) => report.push(...turn.report.filter((line) => /: (removed|not shown|no room)/.test(line))));

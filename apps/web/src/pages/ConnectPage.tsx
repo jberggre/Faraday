@@ -16,7 +16,8 @@ import { AccordionList, AccordionRow } from "../Accordion.tsx";
 import { ConnectedList, MarketplaceGrid } from "./ConnectMarketplace.tsx";
 import { AddProvider } from "../AddProvider.tsx";
 import { HandoffSetup } from "../HandoffSetup.tsx";
-import { LedgerAllowances } from "./LedgerAllowances.tsx";
+import { ProviderList } from "./ProviderList.tsx";
+import { AutoCard } from "./AutoCard.tsx";
 import { DesktopPanel } from "../DesktopPanel.tsx";
 
 type ConnectTab = "connected" | "marketplace";
@@ -33,6 +34,8 @@ export function ConnectPage({
   const { connections, error, reload } = useConnections();
   const [tab, setTab] = useState<ConnectTab>("connected");
   const [addOpen, setAddOpen] = useState(false);
+  // Bumped after any change, so the provider list reads its numbers again.
+  const [changes, setChanges] = useState(0);
 
   const togglePack = async (id: string, enabled: boolean) => {
     try {
@@ -61,6 +64,7 @@ export function ConnectPage({
   const onChanged = async () => {
     await reload();
     await refresh();
+    setChanges((n) => n + 1);
   };
 
   const connected = (connections ?? []).filter((c) => c.state === "connected");
@@ -79,8 +83,18 @@ export function ConnectPage({
           Add provider
         </Button>
       </div>
-      {addOpen && <AddProvider onClose={() => setAddOpen(false)} onChanged={onChanged} notify={notify} />}
-      <LedgerAllowances onAddProvider={() => setAddOpen(true)} onMarketplace={openMarketplace} />
+      {addOpen && <AddProvider onClose={() => { setAddOpen(false); void onChanged(); }} onChanged={onChanged} notify={notify} />}
+      <ProviderList
+        helpers={state.helpers}
+        connections={connections ?? []}
+        sandboxWorks={state.server.sandbox.proven}
+        changes={changes}
+        onChanged={onChanged}
+        notify={notify}
+        onAddProvider={() => setAddOpen(true)}
+        onMarketplace={openMarketplace}
+      />
+      <AutoCard notify={notify} />
       <DesktopPanel notify={notify} />
 
       <HandoffSetup refresh={onChanged} />

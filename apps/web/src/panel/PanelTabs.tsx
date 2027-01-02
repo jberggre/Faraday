@@ -7,9 +7,10 @@ import { TerminalView } from "./TerminalView.tsx";
 import type { SessionDetail } from "../types.ts";
 import { Badge, Button, Icon, MarkdownText, fmtTime, timeAgo } from "../ui.tsx";
 import type { PanelContext } from "./shared.ts";
-import { ApprovalHistory, ArtifactsView, ChecksView, PlanView, RouteBlock } from "./SessionViews.tsx";
+import { ApprovalHistory, ArtifactsView, ChecksView, PlanView } from "./SessionViews.tsx";
 import { countDiffLines, formatElapsed, isRunActive, rememberSideChat, sessionTitle, useNow } from "./shared.ts";
 import type { PanelTab } from "./usePanelLayout.ts";
+import { ContextTab } from "./ContextTab.tsx";
 
 function Muted({ children }: { children: ReactNode }) {
   return <p className="fa-panel-muted">{children}</p>;
@@ -383,6 +384,27 @@ export function TasksTab({ ctx }: { ctx: PanelContext }) {
   const failed = state.runs.filter((r) => r.status === "failed");
   const cancelled = state.runs.filter((r) => r.status === "cancelled");
   const rows = [...state.runs].sort((a, b) => b.startedAt - a.startedAt).slice(0, 40);
+  const task = (run: (typeof rows)[number]) => {
+    const isActive = isRunActive(run);
+    // Run times are in seconds; the ticking clock is in milliseconds.
+    const duration = isActive ? now - run.startedAt * 1000 : ((run.finishedAt ?? run.startedAt) - run.startedAt) * 1000;
+    const title = sessionTitle(state, run.sessionId).replace(/^Plan part: /, "");
+    return (
+      <li key={run.id} className="fa-panel-task">
+        <details>
+          <summary>
+            <Badge tone={run.status === "done" ? "ok" : run.status === "failed" ? "bad" : isActive ? "warn" : "neutral"}>{run.status}</Badge>
+            <span className="fa-plan-name fa-small">{title}</span>
+            <span className="fa-small fa-muted">{formatElapsed(duration)}</span>
+          </summary>
+          <span className="fa-muted fa-small">Started {timeAgo(run.startedAt)}</span>
+          <span className="fa-small">{run.prompt.slice(0, 400) || "(no prompt)"}</span>
+          {run.error && <span className="fa-panel-error fa-small">{run.error.slice(0, 400)}</span>}
+        </details>
+      </li>
+    );
+  };
+  const over = rows.filter((run) => !isRunActive(run));
   return (
     <div className="fa-panel-stack">
       <div className="fa-panel-counts">
@@ -392,23 +414,13 @@ export function TasksTab({ ctx }: { ctx: PanelContext }) {
         {cancelled.length > 0 && <Badge tone="neutral">{cancelled.length} cancelled</Badge>}
       </div>
       {rows.length === 0 && <Muted>No runs yet. Tasks appear here as soon as a turn starts.</Muted>}
-      <ul className="fa-panel-list">
-        {rows.map((run) => {
-          const isActive = isRunActive(run);
-          const duration = isActive ? now - run.startedAt : (run.finishedAt ?? run.startedAt) - run.startedAt;
-          return (
-            <li key={run.id} className="fa-panel-task">
-              <span className="fa-panel-row">
-                <Badge tone={run.status === "done" ? "ok" : run.status === "failed" ? "bad" : isActive ? "warn" : "neutral"}>{run.status}</Badge>
-                <span className="fa-small fa-muted">{formatElapsed(duration)}</span>
-              </span>
-              <span className="fa-small">{run.prompt.slice(0, 90) || "(no prompt)"}</span>
-              <span className="fa-muted fa-small">{sessionTitle(state, run.sessionId)} · {timeAgo(run.startedAt)}</span>
-              {run.error && <span className="fa-panel-error fa-small">{run.error.slice(0, 160)}</span>}
-            </li>
-          );
-        })}
-      </ul>
+      <ul className="fa-panel-list">{rows.filter(isRunActive).map(task)}</ul>
+      {over.length > 0 && (
+        <details>
+          <summary className="fa-small">Finished ({over.length})</summary>
+          <ul className="fa-panel-list">{over.map(task)}</ul>
+        </details>
+      )}
     </div>
   );
 }
@@ -443,36 +455,7 @@ export function ChecksTab({ ctx }: { ctx: PanelContext }) {
 // Plan: the live plan checklist and any saved plan for the open session.
 export function PlanTab({ ctx }: { ctx: PanelContext }) {
   if (!ctx.detail) return <Muted>Open a session to see its plan.</Muted>;
-  return <PlanView detail={ctx.detail} />;
-}
-
-export function ContextTab({ ctx }: { ctx: PanelContext }) {
-  const { detail, state } = ctx;
-  if (!detail) return <Muted>Open a session to inspect the context it was given.</Muted>;
-  const note = [...detail.events].reverse().find((e) => e.type === "note" && e.data.kind === "context");
-  return (
-    <div className="fa-panel-stack">
-      {note ? (
-        <dl className="fa-panel-dl">
-          <dt>Tokens</dt>
-          <dd>{String(note.data.estimatedTokens ?? "?")} of {String(note.data.budgetTokens ?? "?")}</dd>
-          <dt>Compacted</dt>
-          <dd>{note.data.compacted ? "yes" : "no"}</dd>
-          <dt>Prefix hash</dt>
-          <dd className="fa-small">{String(note.data.prefixHash ?? "")}</dd>
-          <dt>Skills</dt>
-          <dd>{Array.isArray(note.data.skills) && note.data.skills.length > 0 ? (note.data.skills as string[]).join(", ") : "none"}</dd>
-          <dt>Knowledge</dt>
-          <dd>{Array.isArray(note.data.knowledge) && note.data.knowledge.length > 0 ? (note.data.knowledge as string[]).join(", ") : "none"}</dd>
-        </dl>
-      ) : (
-        <Muted>No context has been compiled in this session yet.</Muted>
-      )}
-      <RouteBlock detail={detail} />
-      <Muted>Routes available: {state.routes.map((r) => `${r.route} → ${r.chosen}`).join(" · ") || "none"}</Muted>
-      <Muted>Saved facts: {state.facts.length}. Knowledge documents: {state.knowledge.length}.</Muted>
-    </div>
-  );
+  return <PlanView detail={ctx.detail} notify={ctx.notify} />;
 }
 
 export function TabBody({ tab, ctx }: { tab: PanelTab; ctx: PanelContext }) {

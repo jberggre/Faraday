@@ -29,6 +29,8 @@ export interface PlanStepLine {
   estimate: string;
   /** Plain lines for a gui step (apps, hostnames, actions); null for any other step. */
   gui: string[] | null;
+  /** What this step's copy of the project did not get, in plain words; null when nothing was held back. */
+  leftOut: string | null;
 }
 
 export interface PlanButtons {
@@ -114,20 +116,54 @@ export function guiDetails(step: RoutedStep): string[] | null {
   return [`Apps: ${apps}`, `Sites: ${hosts}`, `Allowed: ${actions}`];
 }
 
+function leftOutLine(files: string[] | undefined): string | null {
+  if (!files?.length) return null;
+  const more = files.length > 10 ? ` and ${files.length - 10} more` : "";
+  return `Not sent outside, because they were written from your own files: ${files.slice(0, 10).join(", ")}${more}`;
+}
+
 /** One line per step, in plan order. */
 export function stepLines(plan: RoutedPlan, unchecked: readonly string[] = []): PlanStepLine[] {
   return plan.steps.map((step, index) => ({
     number: index + 1,
     id: step.id,
     title: step.title,
-    kindLabel: kindLabel(step.kind) + (unchecked.some((check) => check === step.id || check.startsWith(`${step.id}-verify`))
+    kindLabel: kindLabel(step.kind) + (unchecked.some((check) => check === step.id || check.startsWith(`${step.id}-verify`) || plan.steps.some((other) => other.id === check && check.startsWith("job-verify") && other.dependsOn.includes(step.id)))
       ? (step.kind === "build" ? ", done, not checked" : ", no verdict")
       : plan.done?.[step.id] === undefined ? "" : ", done"),
     providerModel: `${step.provider}, ${step.model === "*" ? "default model" : step.model}`,
     reason: step.reason,
     estimate: plainEstimate(step.estimate),
     gui: guiDetails(step),
+    leftOut: leftOutLine(plan.leftOut?.[step.id]),
   }));
+}
+
+export type StepState = "done" | "now" | "stopped" | "waiting";
+
+/** A step's mark: done, being worked on, where the plan stopped, or not started. Steps with nothing left to wait for run together. */
+export function stepState(plan: RoutedPlan, id: string): StepState {
+  if (plan.done?.[id] !== undefined) return "done";
+  const ready = plan.steps.find((step) => step.id === id)?.dependsOn.every((before) => plan.done?.[before] !== undefined) ?? false;
+  if (ready && (plan.state === "running" || plan.state === "approved")) return "now";
+  return ready && plan.state === "failed" ? "stopped" : "waiting";
+}
+
+/** Who a step is on, in a word or two. */
+export function stepWho(provider: string): string {
+  const names: Record<string, string> = { local: "This computer", claude: "Claude Code", agy: "Antigravity", codex: "Codex", copilot: "Copilot", opencode: "OpenCode", openrouter: "OpenRouter" };
+  return names[provider] ?? provider;
+}
+
+/** The one line the chat keeps once a plan is under way. Null while it still needs the owner's yes. */
+export function planProgress(plan: RoutedPlan): string | null {
+  if (plan.state === "proposed") return null;
+  const total = plan.steps.length;
+  const next = plan.steps.findIndex((step) => plan.done?.[step.id] === undefined);
+  // The tests at the end can fail a plan whose steps are all done.
+  if (next < 0) return plan.state === "failed" ? `Failed after all ${total} steps` : `All ${total} steps done`;
+  if (plan.state === "running" || plan.state === "approved") return `Step ${next + 1} of ${total}: ${plan.steps[next]!.title}`;
+  return `${stateLabel(plan.state)} at step ${next + 1} of ${total}`;
 }
 
 /** The banner for a plan whose task came from outside text. Null for the owner's own task. */
@@ -169,37 +205,6 @@ export function lastRunText(lastRun: LastRunShape | undefined): string | null {
 /** The plain note shown when the daemon answers that plans are off. Null for any other error. */
 export function plansOffNote(error: string): string | null {
   return error === "plans are off" ? "Plans are turned off" : null;
-}
-
-export interface ProviderOption {
-  value: string;
-  label: string;
-}
-
-const KNOWN_PROVIDERS: readonly ProviderOption[] = [
-  { value: "local", label: "This computer (local)" },
-  { value: "gemini", label: "Gemini CLI" },
-  { value: "claude", label: "Claude" },
-  { value: "codex", label: "Codex" },
-  { value: "opencode", label: "OpenCode" },
-  { value: "qwen", label: "Qwen" },
-  { value: "copilot", label: "Copilot" },
-  { value: "hermes", label: "Hermes" },
-  { value: "agy", label: "Antigravity (agy)" },
-  { value: "openrouter", label: "OpenRouter" },
-  { value: "sambanova", label: "SambaNova" },
-  { value: "groq", label: "Groq" },
-  { value: "cohere", label: "Cohere" },
-  { value: "cloudflare", label: "Cloudflare" },
-];
-
-/** Known provider choices for the step editor dropdown, preserving an unknown current value. */
-export function providerOptions(current: string): ProviderOption[] {
-  const trimmed = current.trim();
-  if (!trimmed || KNOWN_PROVIDERS.some((option) => option.value === trimmed)) {
-    return [...KNOWN_PROVIDERS];
-  }
-  return [{ value: trimmed, label: trimmed }, ...KNOWN_PROVIDERS];
 }
 
 /** Everything the card shows for one plan. */

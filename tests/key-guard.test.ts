@@ -120,8 +120,8 @@ test("a helper Faraday can't shut in is not run, and says so", async () => {
   const saved = process.env.FARADAY_NO_HELPER_SANDBOX;
   delete process.env.FARADAY_NO_HELPER_SANDBOX;
   try {
-    for (const id of ["copilot", "opencode", "hermes", "qwen", "codex", "gemini", "freebuff"]) assert.match((await helperRefusal(id, id)) ?? "", /can't shut .* in yet/, id);
-    if (proven) assert.equal(await helperRefusal("claude", "Claude Code"), null);
+    for (const id of ["hermes", "qwen", "gemini", "freebuff"]) assert.match((await helperRefusal(id, id)) ?? "", /can't shut .* in yet/, id);
+    if (proven) for (const id of ["claude", "agy", "opencode", "copilot", "codex"]) assert.equal(await helperRefusal(id, id), null, id);
   } finally {
     if (saved !== undefined) process.env.FARADAY_NO_HELPER_SANDBOX = saved;
   }

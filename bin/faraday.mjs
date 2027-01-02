@@ -4,7 +4,7 @@
 //   faraday app        start the daemon and open the web app
 //   faraday <command>  delegate to the CLI
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
@@ -358,13 +358,24 @@ function autostartCommand(word) {
   return result.ok ? 0 : 1;
 }
 
+/** Runs the command line itself, and hands on a signal so that ending this also ends that. */
 function runCli(cliArgs, extraEnv = {}) {
-  const result = spawnSync(process.execPath, [...nodeArgs, join(root, "apps/cli/src/main.ts"), ...cliArgs], {
+  const child = spawn(process.execPath, [...nodeArgs, join(root, "apps/cli/src/main.ts"), ...cliArgs], {
     cwd: process.cwd(),
     env: { ...process.env, FARADAY_HOME: dataDir(), ...extraEnv },
     stdio: "inherit",
   });
-  return typeof result.status === "number" ? result.status : 1;
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const forward = (signal) => child.kill(signal);
+  for (const signal of signals) process.on(signal, forward);
+  return new Promise((done) => {
+    const end = (status) => {
+      for (const signal of signals) process.off(signal, forward);
+      done(status);
+    };
+    child.once("error", () => end(1));
+    child.once("exit", (status) => end(typeof status === "number" ? status : 1));
+  });
 }
 
 /** The --port of a command line, undefined when there is none, null when it is not a port. */
@@ -391,7 +402,7 @@ async function main() {
     return;
   }
   if (first === "--help" || first === "-h" || first === "help") {
-    process.exitCode = runCli(["--help"]);
+    process.exitCode = await runCli(["--help"]);
     return;
   }
   if (first === "status") {
@@ -424,7 +435,7 @@ async function main() {
   if (appCommands.includes(first)) {
     const rest = argv.slice(1);
     if (rest.includes("--help") || rest.includes("-h")) {
-      process.exitCode = runCli(["--help"]);
+      process.exitCode = await runCli(["--help"]);
       return;
     }
     const port = portFlag(rest);
@@ -440,7 +451,7 @@ async function main() {
   }
   // Asking for help needs no daemon.
   if (argv.includes("--help") || argv.includes("-h")) {
-    process.exitCode = runCli(["--help"]);
+    process.exitCode = await runCli(["--help"]);
     return;
   }
   // No arguments or CLI flags: open the CLI console. Start/reuse the daemon
@@ -463,7 +474,7 @@ async function main() {
     return;
   }
   const token = readToken(dir);
-  process.exitCode = runCli(cliArgs, {
+  process.exitCode = await runCli(cliArgs, {
     FARADAY_DAEMON_URL: daemon.control.url,
     FARADAY_DAEMON_TOKEN: token,
   });

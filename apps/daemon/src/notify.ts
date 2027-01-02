@@ -116,6 +116,8 @@ export function startNotices(service: FaradayService, options: NoticeOptions = {
       turnEnded(event, "failed");
     } else if (event.type === "runner.finished") {
       say("done");
+    } else if (event.type === "runner.checkin" && event.data.needs) {
+      say("question");
     } else if (event.type === "runner.failed") {
       say("failed");
     }

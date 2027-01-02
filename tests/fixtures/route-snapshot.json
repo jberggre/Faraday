@@ -17,7 +17,17 @@
     },
     {
       "method": "DELETE",
+      "path": "/api/goals/:param",
+      "authRequired": true
+    },
+    {
+      "method": "DELETE",
       "path": "/api/grants/:param",
+      "authRequired": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/helpers/copilot/token",
       "authRequired": true
     },
     {
@@ -97,6 +107,11 @@
     },
     {
       "method": "GET",
+      "path": "/api/auto",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
       "path": "/api/benchmarks",
       "authRequired": true
     },
@@ -137,6 +152,21 @@
     },
     {
       "method": "GET",
+      "path": "/api/faraday-picture",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/fleet",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/folders",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
       "path": "/api/goals",
       "authRequired": true
     },
@@ -158,6 +188,11 @@
     {
       "method": "GET",
       "path": "/api/helpers",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/helpers/copilot/token",
       "authRequired": true
     },
     {
@@ -212,6 +247,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/plans/:param/choices/:param",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/providers/:param/models",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
       "path": "/api/providers/catalog",
       "authRequired": true
     },
@@ -219,6 +264,11 @@
       "method": "GET",
       "path": "/api/providers/openrouter/oauth/callback",
       "authRequired": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/resources",
+      "authRequired": true
     },
     {
       "method": "GET",
@@ -247,6 +297,16 @@
     },
     {
       "method": "GET",
+      "path": "/api/suggestions/goal-ideas",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
+      "path": "/api/suggestions/sample",
+      "authRequired": true
+    },
+    {
+      "method": "GET",
       "path": "/api/update",
       "authRequired": true
     },
@@ -263,6 +323,11 @@
     {
       "method": "PATCH",
       "path": "/api/facts/:param",
+      "authRequired": true
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/goals/:param",
       "authRequired": true
     },
     {
@@ -428,6 +493,11 @@
     {
       "method": "POST",
       "path": "/api/fence/prove",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/goals",
       "authRequired": true
     },
     {
@@ -752,7 +822,17 @@
     },
     {
       "method": "POST",
+      "path": "/api/suggestions/:param/close",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
       "path": "/api/suggestions/:param/discard",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/suggestions/:param/job",
       "authRequired": true
     },
     {
@@ -787,12 +867,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/suggestions/goal-ideas",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/suggestions/sample",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
       "path": "/api/suggestions/scan",
       "authRequired": true
     },
     {
       "method": "POST",
       "path": "/api/suggestions/sources",
+      "authRequired": true
+    },
+    {
+      "method": "POST",
+      "path": "/api/suggestions/strict",
       "authRequired": true
     },
     {
@@ -842,6 +937,11 @@
     },
     {
       "method": "PUT",
+      "path": "/api/auto",
+      "authRequired": true
+    },
+    {
+      "method": "PUT",
       "path": "/api/browser",
       "authRequired": true
     },
@@ -852,7 +952,22 @@
     },
     {
       "method": "PUT",
+      "path": "/api/faraday-picture",
+      "authRequired": true
+    },
+    {
+      "method": "PUT",
+      "path": "/api/fleet/:param",
+      "authRequired": true
+    },
+    {
+      "method": "PUT",
       "path": "/api/harness",
+      "authRequired": true
+    },
+    {
+      "method": "PUT",
+      "path": "/api/helpers/copilot/token",
       "authRequired": true
     },
     {
@@ -888,6 +1003,11 @@
     {
       "method": "PUT",
       "path": "/api/search",
+      "authRequired": true
+    },
+    {
+      "method": "PUT",
+      "path": "/api/sessions/:param/target",
       "authRequired": true
     }
   ]

@@ -2,11 +2,12 @@
 // It walks names and dates only, then opens a few files per scan, newest first, and keeps one sentence about each.
 // What may be opened is decided in reach.ts, not here. The text of a file is read by the
 // local model alone, one file per call, so a file that tries to give orders can spoil nothing but its own sentence.
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { copyFile, mkdir, open, opendir, rm, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, sep } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { confineWorkspace, runCommand } from "@faraday/sys";
+import { TEST_COPY_MARK } from "@faraday/protocol";
 import { hideSecrets, PERSONAL_MARK, readVerdict } from "../reach.ts";
 import type { Chat, Observation } from "./types.ts";
 import { firstDate } from "./dates.ts";
@@ -84,6 +85,21 @@ export interface FindDeps {
   rules: DocumentRules;
   signal?: AbortSignal;
   maxEntries?: number;
+  /** The owner's home folder, where test copies of Faraday are also known by their name. */
+  home?: string;
+}
+
+/** One of Faraday's own test copies: marked by the test setup, or named ~/faraday-*-test. */
+const isTestCopy = (folder: string, home?: string): boolean =>
+  (dirname(folder) === home && /^faraday-.*-test$/.test(basename(folder))) || existsSync(join(folder, TEST_COPY_MARK));
+
+/** True for a file in a test copy below one of the folders the scan starts from. */
+export function inTestCopy(path: string, roots: string[], home: string): boolean {
+  if (!roots.some((root) => path.startsWith(root + sep))) return false;
+  for (let folder = dirname(path); !roots.includes(folder) && folder !== dirname(folder); folder = dirname(folder)) {
+    if (isTestCopy(folder, home)) return true;
+  }
+  return false;
 }
 
 /** Finds readable documents by name and date. Opens none of them, follows no links, and rests often to keep the disk free. */
@@ -121,7 +137,7 @@ export async function findDocuments(deps: FindDeps): Promise<FoundFile[]> {
       }
       if (entries > limit || Date.now() - started > MAX_WALK_MS) return withoutCopies(out);
       // Inside a code project only the top is looked at. The projects source covers the rest.
-      if (!project) next.push(...folders.filter((path) => !deps.skip.some((own) => path === own || path.startsWith(own + sep)) && deps.rules.verdict(path) === "ok"));
+      if (!project) next.push(...folders.filter((path) => !isTestCopy(path, deps.home) && !deps.skip.some((own) => path === own || path.startsWith(own + sep)) && deps.rules.verdict(path) === "ok"));
     }
     level = next;
   }
@@ -366,7 +382,7 @@ export async function documentFacts(deps: DocumentDeps): Promise<Observation[]> 
   const gone: string[] = [];
   for (const file of known.values()) {
     if (here.has(file.path)) continue;
-    const there = mayRead(deps.rules, file.path) && (await stat(file.path).catch(() => null)) !== null;
+    const there = !inTestCopy(file.path, deps.roots, deps.home) && mayRead(deps.rules, file.path) && (await stat(file.path).catch(() => null)) !== null;
     if (!there) gone.push(file.path);
   }
   deps.memory.forget(gone);

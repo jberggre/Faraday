@@ -9,6 +9,8 @@
 //     prompt sets (estimatedTokens and segments.system; tool descriptions are part of the system prompt). Compared with its
 //     own diff. UPDATE_GOLDEN_PROMPTS=1 rewrites it.
 // Those three fields are removed from the events before they are compared, so a prompt change shows up in the prompts file.
+// The recorded traces must not depend on whether this computer has OpenSCAD.
+process.env.FARADAY_OPENSCAD = "/nonexistent";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createFakeServer } from "./helpers/fakeServer.ts";
 import { asksForNotes, notesOn } from "./helpers/scriptedRun.ts";

@@ -1,9 +1,9 @@
-// Watches on the Automate page: set one up in plain words, and see, pause or delete them.
-import { useEffect, useState } from "react";
+// Setting up a watch in plain words. The job board shows and pauses them.
+import { useState } from "react";
 import type { BootstrapState, WatchType } from "@faraday/protocol";
-import { apiDelete, apiPatch, apiPost } from "../api.ts";
+import { apiPost } from "../api.ts";
 import type { NotifyFn } from "../types.ts";
-import { Badge, Button, Card, EmptyState, Icon, Toggle, timeAgo } from "../ui.tsx";
+import { Button, Card } from "../ui.tsx";
 
 const KINDS: Record<WatchType, { label: string; ask: string; hint: string; usual: number; min: number }> = {
   folder: { label: "a new or changed file in a folder", ask: "Folder, inside the project", hint: "inbox", usual: 2, min: 1 },
@@ -12,10 +12,8 @@ const KINDS: Record<WatchType, { label: string; ask: string; hint: string; usual
   job: { label: "a job finishes or fails", ask: "Job", hint: "", usual: 1, min: 1 },
 };
 
-export function Watches({ state, refresh, notify, openSession }: { state: BootstrapState; refresh: () => Promise<void>; notify: NotifyFn; openSession: (id: string) => void }) {
-  const watches = state.jobs.filter((job) => job.kind === "watch");
+export function Watches({ state, refresh, notify }: { state: BootstrapState; refresh: () => Promise<void>; notify: NotifyFn }) {
   const jobs = state.jobs.filter((job) => !job.kind);
-  const [open, setOpen] = useState(false);
   const [type, setType] = useState<WatchType>("folder");
   const [target, setTarget] = useState("");
   const [contains, setContains] = useState("");
@@ -26,14 +24,6 @@ export function Watches({ state, refresh, notify, openSession }: { state: Bootst
   const [workspaceId, setWorkspaceId] = useState(state.workspaces[0]?.id ?? "");
   const [access, setAccess] = useState<"ask" | "auto">("ask");
   const [busy, setBusy] = useState("");
-
-  // A check sends no live event, so the page looks again while a watch is on.
-  const on = watches.some((job) => job.enabled);
-  useEffect(() => {
-    if (!on) return;
-    const timer = window.setInterval(() => void refresh(), 30_000);
-    return () => window.clearInterval(timer);
-  }, [on, refresh]);
 
   const attempt = async (key: string, work: () => Promise<unknown>, done?: string) => {
     setBusy(key);
@@ -59,17 +49,11 @@ export function Watches({ state, refresh, notify, openSession }: { state: Bootst
     setTarget("");
     setContains("");
     setText("");
-    setOpen(false);
   };
 
   const kind = KINDS[type];
   return (
-    <Card
-      title="Watches"
-      subtitle="Faraday looks for something and then tells you, or starts a task. Looking uses no model."
-      actions={<Button variant="subtle" size="sm" onClick={() => setOpen((s) => !s)}><Icon name="plus" size={14} /> New watch</Button>}
-    >
-      {open && (
+    <Card title="New watch" subtitle="Faraday looks for something and then tells you, or starts a task. Looking uses no model.">
         <div className="fa-add-form">
           <div className="fa-form-grid">
             <label className="fa-field">
@@ -141,46 +125,8 @@ export function Watches({ state, refresh, notify, openSession }: { state: Bootst
           {action === "task" && type === "page" && <p className="fa-muted fa-small">A task started by a web page can read and report. It cannot approve anything or change files, because strangers write web pages.</p>}
           <div className="fa-form-actions">
             <Button variant="primary" size="sm" onClick={() => void add()} disabled={busy === "add" || !target.trim() || (action === "task" && !text.trim())}>Start watching</Button>
-            <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>Cancel</Button>
           </div>
         </div>
-      )}
-      {watches.length === 0 ? (
-        <EmptyState icon="automate" title="No watches yet" text='Set one up here, or ask in a chat: "tell me when a new file lands in inbox".' />
-      ) : (
-        <div className="fa-stack-sm">
-          {watches.map((job) => {
-            const watch = job.watch!;
-            const project = state.workspaces.find((w) => w.id === job.workspaceId)?.name ?? "no project";
-            return (
-              <article className={`fa-job-card ${job.enabled ? "" : "is-paused"}`} key={job.id}>
-                <div className="fa-job-head">
-                  <div>
-                    <strong>{job.title}</strong>
-                    <span className="fa-muted fa-small"> · {project} · every {watch.everyMinutes} min{watch.contains ? ` · only "${watch.contains}"` : ""}</span>
-                  </div>
-                  <Toggle checked={job.enabled} label={`Watch ${job.title}`} onChange={(next) => void attempt(job.id, () => apiPatch(`/jobs/${job.id}`, { enabled: next }))} />
-                </div>
-                <p className="fa-job-prompt">{watch.action === "task" ? `Then: ${job.prompt}` : "Then: tell me"}</p>
-                {watch.found && <p className="fa-job-prompt">Last found, {timeAgo(watch.foundAt)}: {watch.found}</p>}
-                <div className="fa-chip-row">
-                  {job.lastStatus && <Badge tone={job.lastStatus === "watching" ? "ok" : "warn"}>{job.enabled || job.lastStatus !== "watching" ? job.lastStatus : "paused"}</Badge>}
-                  <span className="fa-muted fa-small">{job.lastRunAt ? `looked ${timeAgo(job.lastRunAt)}` : "not looked yet"}</span>
-                </div>
-                <div className="fa-chip-row">
-                  <Button variant="subtle" size="sm" disabled={!job.enabled || busy === job.id} onClick={() => void attempt(job.id, () => apiPost(`/watches/${job.id}/check`))}>
-                    <Icon name="refresh" size={14} /> Check now
-                  </Button>
-                  {job.lastSessionId && <Button variant="ghost" size="sm" onClick={() => openSession(job.lastSessionId as string)}>Open last task</Button>}
-                  <Button variant="ghost" size="sm" onClick={() => window.confirm("Delete this watch? The files it watched stay.") && void attempt(job.id, () => apiDelete(`/jobs/${job.id}`), "Watch deleted.")}>
-                    <Icon name="trash" size={14} /> Delete
-                  </Button>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      )}
     </Card>
   );
 }

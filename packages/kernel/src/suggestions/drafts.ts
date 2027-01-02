@@ -10,7 +10,7 @@ import { confineWorkspace } from "@faraday/sys";
 import { makeDesignPack } from "./designPack.ts";
 import { PERSONAL_MARK } from "../reach.ts";
 import { isFileKey } from "./documents.ts";
-import { writeMessage } from "./message.ts";
+import { notInFile, writeMessage } from "./message.ts";
 import { dayText } from "./dates.ts";
 import type { Chat, ChatMessage, Suggestion } from "./types.ts";
 
@@ -229,8 +229,13 @@ async function makeMessage(deps: DraftDeps, s: Suggestion, dir: string, change: 
   const chat: Chat = (messages) => deps.chat(messages.map((m, i) => (i === 1 ? { ...m, content: `${PERSONAL_MARK}\n${m.content}` } : m)));
   const message = await writeMessage(chat, { task: s.why, name: basename(path), text, today: dayText(new Date()), change, before, answer: wanted });
   writeFileSync(last, message, "utf8");
-  writeFileSync(join(dir, "README.md"), `# A message to send\n\nIt is in message.txt. Every number, date and name in it was found in ${basename(path)}. Whether it says the right thing is for you to judge. Nothing has been sent.\n`, "utf8");
-  return "Checked against your file. Read it before you send it.";
+  // Only the file may support the claim that something was found in it.
+  const outside = notInFile(message, `${text}\n${basename(path)}`);
+  const checked = outside.length
+    ? `Not all of it is in ${basename(path)}: ${outside.join(" ")} Check those parts against what you answered or asked for.`
+    : `Every number, date and name in it was found in ${basename(path)}.`;
+  writeFileSync(join(dir, "README.md"), `# A message to send\n\nIt is in message.txt. ${checked} Whether it says the right thing is for you to judge. Nothing has been sent.\n`, "utf8");
+  return outside.length ? "Not all of it is in your file: some comes from your answer or your change. Read it before you send it." : "Checked against your file. Read it before you send it.";
 }
 
 /** Copies a project's files without its git folder. Links that lead out of the source are left behind. */

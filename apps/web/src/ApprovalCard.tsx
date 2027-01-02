@@ -7,7 +7,24 @@ import type { NotifyFn } from "./types.ts";
 import { Badge, Button, Icon, statusTone } from "./ui.tsx";
 
 /** What these save outlives the chat, so the whole text is shown, never behind a scroll bar. */
-const KEPT = new Set(["memory_add", "remind", "schedule_task"]);
+const KEPT = new Set(["memory_add", "remind", "schedule_task", "mission"]);
+
+/** A job's card is "Label: value" lines, shown as two columns. */
+function JobFacts({ body }: { body: string }) {
+  return (
+    <dl className="fa-job-facts">
+      {body.split("\n").map((line) => {
+        const at = line.indexOf(": ");
+        return (
+          <div key={line}>
+            <dt>{line.slice(0, at)}</dt>
+            <dd>{line.slice(at + 2)}</dd>
+          </div>
+        );
+      })}
+    </dl>
+  );
+}
 
 export function ApprovalCard({
   approvalId,
@@ -39,6 +56,7 @@ export function ApprovalCard({
       notify(error instanceof Error ? error.message : String(error), "error");
     }
   };
+  const isJob = approval.action.tool === "mission";
   return (
     <div className={`fa-approval ${pending ? "is-pending" : "is-decided"} ${compact ? "is-compact" : ""}`}>
       <div className="fa-approval-head">
@@ -59,7 +77,7 @@ export function ApprovalCard({
         </div>
       </div>
       {reason && <p className="fa-approval-reason">{reason}</p>}
-      {(!compact || approval.action.tool.startsWith("web_") || approval.action.effects.sendOrKeep) && approval.action.preview.body && (
+      {isJob && approval.action.preview.body ? <JobFacts body={approval.action.preview.body} /> : (!compact || approval.action.tool.startsWith("web_") || approval.action.effects.sendOrKeep) && approval.action.preview.body && (
         <pre className={`fa-preview fa-preview-${approval.action.preview.kind}${KEPT.has(approval.action.tool) ? " fa-preview-whole" : ""}`}>{approval.action.preview.body}</pre>
       )}
       {approval.action.ownerAct && (
@@ -68,7 +86,7 @@ export function ApprovalCard({
       {pending ? (
         <div className="fa-approval-actions">
           <Button variant="primary" size="sm" onClick={() => void decide("once")}>
-            {approval.action.effects.sendOrKeep ? "Send it" : "Allow once"}
+            {approval.action.effects.sendOrKeep ? "Send it" : isJob ? "Start it" : "Allow once"}
           </Button>
           {!approval.action.effects.onlyOnce && (
             <>
@@ -83,7 +101,7 @@ export function ApprovalCard({
             </>
           )}
           <Button variant="ghost" size="sm" onClick={() => void decide("deny")}>
-            {approval.action.effects.sendOrKeep ? "Keep it here" : "Deny"}
+            {approval.action.effects.sendOrKeep ? "Keep it here" : isJob ? "No thanks" : "Deny"}
           </Button>
         </div>
       ) : (

@@ -2,6 +2,8 @@
 // arguments; the store never reads the system clock. Reads live in ledgerWindows.ts.
 import type { DatabaseSync } from "node:sqlite";
 import type { Units } from "@faraday/protocol";
+import type { Gauge } from "../helperAllowance.ts";
+import { WINDOW_MS } from "./estimate.ts";
 import { migrateLedger } from "./schema.ts";
 import type { PoolKind } from "./routingConfigTypes.ts";
 import type { WindowState } from "./score.ts";
@@ -29,6 +31,11 @@ export type UsageEvent = Units & {
 export type { PoolKind, WindowState };
 
 let savepointCounter = 0;
+
+const AGY_GROUPS = ["agy:gemini", "agy:claude"];
+/** Antigravity has one allowance for its Claude models and one for the rest. "*" is a model nobody named. */
+export const modelGroup = (provider: string, model: string): string => (provider === "claude" || model.startsWith("claude") || (provider === "agy" && model.startsWith("gpt")) ? "claude" : provider === "agy" ? "gemini" : provider);
+const blockKey = (provider: string, model?: string): string => (provider === "agy" && model && model !== "*" ? `agy:${modelGroup(provider, model)}` : provider);
 
 export class LedgerStore {
   readonly db: DatabaseSync;
@@ -109,6 +116,119 @@ export class LedgerStore {
       this.db.prepare("DELETE FROM reservation WHERE run_id = ? AND step_id = ?").run(runId, stepId);
       if (actual !== undefined) this.recordUsage(actual);
     });
+  }
+
+  /** Keeps a provider out until `until`. A block already running longer is left as it is. */
+  block(provider: string, until: string, reason: "limit" | "sign-in", model?: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO provider_block (provider, until, reason) VALUES (?, ?, ?)
+         ON CONFLICT (provider) DO UPDATE SET until = excluded.until, reason = excluded.reason
+         WHERE excluded.until > provider_block.until`,
+      )
+      .run(blockKey(provider, reason === "limit" ? model : undefined), canonicalIso(until), reason);
+  }
+
+  /** Keeps how much had been used when a window ran out. A reset more than five hours off is the week's. */
+  noteLimit(provider: string, resetAt: string | undefined, at: string): void {
+    const now = canonicalIso(at);
+    const reset = resetAt === undefined ? undefined : canonicalIso(resetAt);
+    const window = reset !== undefined && Date.parse(reset) - Date.parse(now) > WINDOW_MS["5h"] ? "week" : "5h";
+    const end = reset !== undefined && reset > now ? reset : now;
+    const tokens = this.tokensBetween(provider, new Date(Date.parse(end) - WINDOW_MS[window]).toISOString(), now);
+    if (tokens > 0) this.db.prepare("INSERT INTO limit_hit (provider, win, tokens, at) VALUES (?, ?, ?, ?)").run(provider, window, tokens, now);
+  }
+
+  /** Oldest first. */
+  tokensAtPastLimits(provider: string, window: "5h" | "week"): number[] {
+    const rows = this.db.prepare("SELECT tokens FROM limit_hit WHERE provider = ? AND win = ? ORDER BY at, id").all(provider, window) as Array<{ tokens: number }>;
+    return rows.map((row) => Number(row.tokens));
+  }
+
+  /** Tokens in and out recorded after `from`, up to and including `to`. */
+  tokensBetween(provider: string, from: string, to: string): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS tokens FROM usage_event WHERE provider = ? AND at > ? AND at <= ?")
+      .get(provider, canonicalIso(from), canonicalIso(to)) as { tokens: number };
+    return Number(row.tokens);
+  }
+
+  firstUseAfter(provider: string, from: string): string | null {
+    const row = this.db
+      .prepare("SELECT MIN(at) AS at FROM usage_event WHERE provider = ? AND at > ? AND tokens_in + tokens_out > 0")
+      .get(provider, canonicalIso(from)) as { at: string | null };
+    return row.at;
+  }
+
+  /**
+   * When the block on this provider ends, or null when it has none running at `now`. Antigravity's two model
+   * groups are blocked apart. Without a model, a block on either group counts.
+   */
+  blockedUntil(provider: string, now: string, model?: string): string | null {
+    const known = blockKey(provider, model);
+    const keys = provider !== "agy" ? [provider] : known === provider ? [provider, ...AGY_GROUPS] : [provider, known];
+    const ends = keys.flatMap((key) => this.blockOn(key, now) ?? []).sort();
+    return ends.at(-1) ?? null;
+  }
+
+  /** When all of the provider is back: null while any of its model groups can still be used. */
+  wholeBlockedUntil(provider: string, now: string): string | null {
+    const whole = this.blockOn(provider, now);
+    if (provider !== "agy") return whole;
+    const groups = AGY_GROUPS.map((key) => this.blockOn(key, now));
+    return groups.every((until) => until !== null) ? [...(groups as string[]).sort().slice(0, 1), ...(whole ? [whole] : [])].sort().at(-1)! : whole;
+  }
+
+  private blockOn(key: string, now: string): string | null {
+    const row = this.db
+      .prepare("SELECT until FROM provider_block WHERE provider = ? AND until > ?")
+      .get(key, canonicalIso(now)) as { until: string } | undefined;
+    return row?.until ?? null;
+  }
+
+  /** How a model on this computer did at one kind of work. */
+  noteOutcome(kind: string, provider: string, model: string, ok: boolean, at: string): void {
+    this.db.prepare("INSERT INTO role_outcome (kind, provider, model, ok, at) VALUES (?, ?, ?, ?, ?)").run(kind, provider, model, ok ? 1 : 0, canonicalIso(at));
+  }
+
+  /** Three of its last five tries at this kind of work failed, counting only the last 7 days. */
+  keepsFailing(kind: string, provider: string, model: string, now: string): boolean {
+    const from = new Date(Date.parse(now) - 7 * 24 * 3_600_000).toISOString();
+    const rows = this.db
+      .prepare("SELECT ok FROM role_outcome WHERE kind = ? AND provider = ? AND model = ? AND at > ? ORDER BY at DESC, rowid DESC LIMIT 5")
+      .all(kind, provider, model, from) as Array<{ ok: number }>;
+    return rows.filter((row) => !row.ok).length >= 3;
+  }
+
+  /** When the provider was last asked for its allowance, whether or not it answered. */
+  askedAt(provider: string): string | null {
+    const row = this.db.prepare("SELECT at FROM helper_asked WHERE provider = ?").get(provider) as { at: string } | undefined;
+    return row?.at ?? null;
+  }
+
+  noteAsked(provider: string, at: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO helper_asked (provider, at) VALUES (?, ?)").run(provider, canonicalIso(at));
+  }
+
+  /** Keeps the latest reading of each window. */
+  saveGauges(gauges: Gauge[]): void {
+    const save = this.db.prepare(
+      `INSERT OR REPLACE INTO helper_gauge (provider, grp, win, remaining, reset_at, length_ms, read_at, source, overage)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.inSavepoint(() => {
+      for (const g of gauges) save.run(g.provider, g.group, g.window, g.remaining, g.resetAt, g.lengthMs, g.readAt, g.source, g.overage);
+    });
+  }
+
+  gauges(provider: string, group: string): Gauge[] {
+    const rows = this.db
+      .prepare(
+        `SELECT provider, grp AS "group", win AS "window", remaining, reset_at AS resetAt, length_ms AS lengthMs,
+           read_at AS readAt, source, overage FROM helper_gauge WHERE provider = ? AND grp = ? ORDER BY win`,
+      )
+      .all(provider, group) as unknown as Gauge[];
+    return rows.map((row) => ({ ...row }));
   }
 
   /** Removes holds whose expiry has passed at `now`. Returns how many were removed. */

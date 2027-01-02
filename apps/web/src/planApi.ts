@@ -1,6 +1,6 @@
 // Requests for the plan card. Built on the shared api helper, like providerApi.ts.
 // The daemon has no list route for plans, so the web remembers the plan id it was given for each session.
-import type { RoutedPlan } from "@faraday/protocol";
+import type { StepChoice, RoutedPlan } from "@faraday/protocol";
 import { apiDelete, apiGet, apiPost } from "./api.ts";
 import type { LastRunShape } from "./planCardModel.ts";
 
@@ -127,4 +127,8 @@ export async function removePlanStep(id: string, stepId: string): Promise<Routed
 export async function retryPlan(id: string): Promise<RoutedPlan> {
   const res = await apiPost<{ plan: RoutedPlan }>(`/plans/${id}/retry`);
   return res.plan;
+}
+
+export async function loadStepChoices(id: string, stepId: string): Promise<StepChoice[]> {
+  return (await apiGet<{ choices: StepChoice[] }>(`/plans/${id}/choices/${stepId}`)).choices;
 }

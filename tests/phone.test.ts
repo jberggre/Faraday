@@ -276,3 +276,18 @@ test("the QR code has its three corners and grows with the link", () => {
   for (const [x, y] of [[0, 0], [30, 0], [0, 30]]) assert.ok(grid[y][x] && grid[y + 3][x + 3] && !grid[y + 1][x + 1]);
   assert.throws(() => qrMatrix("x".repeat(400)));
 });
+
+test("a phone sees the picker's choices and picks a model, but not an agent app", async (t) => {
+  const { far, pairPhone, session, app } = await setup(t);
+  app.service.config.updateModels({ ollamaUrl: "http://127.0.0.1:1", providers: [] });
+  const { key } = await pairPhone();
+  const models = await far("GET", "/api/phone/models", { key });
+  assert.equal(models.status, 200, models.text);
+  assert.ok((models.body as unknown as Array<{ id: string }>).some((resource) => resource.id === "ollama"));
+  const target = `/api/phone/chats/${session.id}/target`;
+  assert.equal((await far("PUT", target, { key, body: { provider: "claude", model: "sonnet" } })).status, 403);
+  assert.equal((await far("PUT", target, { key, body: { provider: "ollama", model: "main:7b" } })).status, 200);
+  const chat = await far("GET", `/api/phone/chats/${session.id}`, { key });
+  assert.deepEqual(chat.body.target, { provider: "ollama", model: "main:7b" });
+  assert.equal(chat.body.staysLocal, false);
+});
