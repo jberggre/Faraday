@@ -1,14 +1,18 @@
-// Offers to hand a job to Claude Code or Antigravity when the model on this computer could not carry it, and does so
+// Offers to hand a job to an online coding helper when the model on this computer could not carry it, and does so
 // only after the owner's yes to that one hand-off. The signs are plain facts about the run; no model is asked to judge.
 
 import type { RunMode, RunRecord, Workspace } from "@faraday/protocol";
 import { clampText } from "@faraday/protocol";
 import { isConfined } from "@faraday/sys";
 import { isRepeatError, isStuckError } from "./backAndForth.ts";
+import { chatMemory } from "./chatMemory.ts";
 import { checkOutbound, policyOf } from "./fenceFloor.ts";
+import { chatsOf } from "./handsOff.ts";
 import { helperConfinement } from "./orchestrator.ts";
 import { PERSONAL_MARK, hideSecrets } from "./reach.ts";
 import { isPersonalChat } from "./reachRun.ts";
+import { dataFiles } from "./helperCopy.ts";
+import { heldPresent, hideHeldNames } from "./heldFiles.ts";
 import { isStepLimitError } from "./stepLimit.ts";
 import type { FaradayService } from "./service.ts";
 
@@ -32,6 +36,10 @@ export interface HandoffOffer {
   prompt: string;
   mode: "build" | "review" | "plan" | "research";
   helpers: HandoffHelper[];
+  /** Records and documents in the folder, left out of the helper's copy unless ticked. */
+  dataFiles: string[];
+  /** Files written from the owner's own files, also left out unless ticked. */
+  heldFiles: string[];
   /** False when the sandbox does not work here, so a helper could read other files. */
   confined: boolean;
 }
@@ -39,12 +47,17 @@ export interface HandoffOffer {
 export const HANDOFF_HELPERS = [
   { id: "claude", plan: "your Claude plan's limits" },
   { id: "agy", plan: "your Google plan's limits" },
+  { id: "codex", plan: "your ChatGPT plan's limits" },
+  { id: "copilot", plan: "your GitHub Copilot plan's limits" },
+  { id: "opencode", plan: "OpenCode's free models, which may learn from what they are sent" },
 ];
+/** Offered even when not installed, so that they can be set up. The others only once installed. */
+const ALWAYS_OFFERED = new Set(["claude", "agy"]);
 
 const HANDOFF_TIMEOUT_MS = 15 * 60_000;
 const ACTIVE = new Set(["planning", "acting", "awaiting_approval"]);
 /** The owner asking for it, in so many words. */
-const ASKED = /\b(hand|send|pass|give|delegate|escalate|ask|use|try)\b[^.\n]{0,40}\b(claude( code)?|antigravity|agy|(an? )?(online|cloud|outside) (helper|model))\b/i;
+const ASKED = /\b(hand|send|pass|give|delegate|escalate|ask|use|try)\b[^.\n]{0,40}\b(claude( code)?|antigravity|agy|codex|copilot|open ?code|(an? )?(online|cloud|outside) (helper|model))\b/i;
 
 /** Why a run looks too big for the model on this computer, or null when nothing says so. */
 export function handoffSign(run: Pick<RunRecord, "status" | "error" | "prompt">): string | null {
@@ -69,14 +82,7 @@ export function handoffBarred(service: FaradayService, sessionId: string, worksp
   if (workspace.private) return "This project is private.";
   if (isConfined(workspace.path)) return "This is a draft folder.";
   // A chat also counts as personal when it carried on from one that was, because its report can repeat what that one saw.
-  const chats = new Set([sessionId]);
-  for (const event of service.store.listEvents(sessionId)) {
-    if (event.type !== "note" || event.data.kind !== "resume" || !Array.isArray(event.data.fromRunIds)) continue;
-    for (const id of event.data.fromRunIds) {
-      const earlier = service.store.getRun(String(id));
-      if (earlier) chats.add(earlier.sessionId);
-    }
-  }
+  const chats = chatsOf(service.store, sessionId);
   for (const chat of chats) {
     if (runIds(service, chat).some((id) => service.store.getRun(id)?.route === "private")) return "This is a private chat.";
     if (isPersonalChat(service.store, chat)) return "This chat has seen your own files.";
@@ -89,29 +95,33 @@ function helpersOf(service: FaradayService): HandoffHelper[] {
   const all = service.connections.listHelpers();
   return HANDOFF_HELPERS.flatMap(({ id, plan }) => {
     const helper = all.find((h) => h.id === id);
-    if (!helper) return [];
+    if (!helper || !(helper.installed || ALWAYS_OFFERED.has(id))) return [];
     const ready = Boolean(helper.canDelegate) && !helper.blockedReason;
     return [{ id, name: helper.name, plan, ready, need: ready ? null : helper.installed ? ("check" as const) : ("install" as const) }];
   });
 }
 
 /** What the helper is told: what was asked in this chat, and where the local model got to. */
-function handoffPrompt(service: FaradayService, sessionId: string, run: RunRecord): string {
+export function handoffPrompt(service: FaradayService, sessionId: string, run: RunRecord): string {
   const events = service.store.listEvents(sessionId);
   const asked = [...new Set(events.flatMap((event) => {
-    if (event.type !== "turn.started" || !event.runId) return [];
+    if (event.type !== "turn.started" || !event.runId || event.data.moved) return [];
     // Text already handed out is not repeated.
     if (service.store.getRun(event.runId)?.model.startsWith("helper:")) return [];
     const text = String(event.data.prompt ?? "").trim();
     return /^(continue|go on|carry on|keep going)[.!]?$/i.test(text) ? [] : [text];
   }))];
-  const last = events.filter((event) => event.runId === run.id && event.type === "assistant.message").at(-1);
+  // The same hiding as a later turn: a reply that used a fact kept on this computer is not sent out.
+  const shown = chatMemory(events, service.store.listFacts(2000), "", false).events;
+  const last = shown.filter((event) => event.runId === run.id && event.type === "assistant.message").at(-1);
   const parts = [
     `Task from the owner of this project:\n${clampText(asked[0] ?? run.prompt, 3000)}`,
     ...(asked.length > 1 ? [`Asked later in the same chat:\n${asked.slice(-4).filter((text) => text !== asked[0]).map((text) => `- ${clampText(text, 600)}`).join("\n")}`] : []),
     ...(last ? [`A smaller model worked on this first. Its last report, which may be wrong:\n${clampText(String(last.data.text ?? ""), 2500)}`] : []),
   ];
-  return hideSecrets(parts.join("\n\n"));
+  const workspace = service.store.getWorkspace(run.workspaceId);
+  const text = hideSecrets(parts.join("\n\n"));
+  return workspace ? hideHeldNames(service.store, workspace.path, text) : text;
 }
 
 const helperMode = (mode: RunMode): HandoffOffer["mode"] => (mode === "build" ? "build" : mode === "plan" ? "plan" : mode === "research" ? "research" : "review");
@@ -128,6 +138,7 @@ export async function handoffOffer(service: FaradayService, sessionId: string, o
   if (!reason) return { offer: null };
   const barred = handoffBarred(service, sessionId, workspace);
   if (barred) return { offer: null, barred };
+  const held = heldPresent(service.store, workspace.path);
   return {
     offer: {
       sessionId,
@@ -137,6 +148,8 @@ export async function handoffOffer(service: FaradayService, sessionId: string, o
       prompt: handoffPrompt(service, sessionId, run),
       mode: helperMode(run.mode),
       helpers: helpersOf(service),
+      dataFiles: dataFiles(workspace.path, policyOf(service.config.config.privacy)).filter((file) => !held.includes(file)),
+      heldFiles: held,
       confined: await helperConfinement(),
     },
   };
@@ -149,6 +162,8 @@ export interface HandoffInput {
   prompt: string;
   /** What the card the owner said yes to stated. */
   confined: boolean;
+  /** Files the owner ticked on that card. */
+  include?: string[];
 }
 
 /** Carries out one hand-off the owner said yes to. Everything is checked again, because the card may be old. */
@@ -161,6 +176,8 @@ export async function startHandoff(service: FaradayService, input: HandoffInput)
   if (!helper.ready) throw new Error(`${helper.name} is not set up yet. Set it up on the Connect page. Nothing was sent.`);
   if (!offer.confined) throw new Error("The sandbox does not work on this computer, so no helper is run. Nothing was sent.");
   if (offer.confined !== input.confined) throw new Error("What the helper could see has changed since this was offered. Read the card again. Nothing was sent.");
+  const include = input.include ?? [];
+  if (!include.every((file) => offer.dataFiles.includes(file) || offer.heldFiles.includes(file))) throw new Error("A ticked file is not in the folder any more. Read the card again. Nothing was sent.");
   const prompt = input.prompt.trim();
   if (!prompt) throw new Error("Type what the helper should do. Nothing was sent.");
   if (prompt.includes(PERSONAL_MARK)) throw new Error("That text comes from your own files. Nothing was sent.");
@@ -183,6 +200,7 @@ export async function startHandoff(service: FaradayService, input: HandoffInput)
         helperId: helper.id,
         prompt,
         mode: offer.mode,
+        data: include,
         sessionId: input.sessionId,
         canAsk: true,
         timeoutMs: HANDOFF_TIMEOUT_MS,

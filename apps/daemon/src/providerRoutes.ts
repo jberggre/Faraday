@@ -1,6 +1,6 @@
 // Owner routes for adding a free provider and saving its key. Pure: each call returns a status and a JSON body.
 // The key arrives only in PUT .../secret, is written through saveProviderKey, and is never returned or audited.
-import { FREE_PROVIDERS, SecretStore, addProvider, clearNeedsSignIn, exchangeOpenRouterCode, finishOpenRouterAuth, isLocalCallback, markNeedsSignIn, saveProviderKey, scrubSecrets, startOpenRouterAuth } from "@faraday/kernel";
+import { FREE_PROVIDERS, SecretStore, addProvider, listHostedModels, clearNeedsSignIn, exchangeOpenRouterCode, finishOpenRouterAuth, isLocalCallback, markNeedsSignIn, saveProviderKey, scrubSecrets, startOpenRouterAuth } from "@faraday/kernel";
 import type { FaradayService, FreeProvider } from "@faraday/kernel";
 
 type Json = Record<string, unknown>;
@@ -18,7 +18,7 @@ export interface ProviderRouteContext {
   query: URLSearchParams;
 }
 
-const ITEM_PATH = /^\/api\/providers\/([a-z0-9-]+)(?:\/(add|secret|test))?$/;
+const ITEM_PATH = /^\/api\/providers\/([a-z0-9-]+)(?:\/(add|secret|test|models))?$/;
 const TEST_TIMEOUT_MS = 15_000;
 
 export async function routeProviders(service: FaradayService, method: string, path: string, body: Json, ctx?: ProviderRouteContext): Promise<ProviderRouteResult | null> {
@@ -39,6 +39,7 @@ export async function routeProviders(service: FaradayService, method: string, pa
     return done(200, { hasSecret: false });
   }
   if (method === "POST" && action === "test") return testProvider(service, entry);
+  if (method === "GET" && action === "models") return models(service, entry);
   return null;
 }
 
@@ -74,7 +75,33 @@ function saveKey(service: FaradayService, entry: FreeProvider, body: Json): Prov
     return fail(400, error instanceof Error ? error.message : "Could not save the key.");
   }
   service.audit("provider.secret.save", `secret saved for ${entry.id}`, {});
+  addSaved(service);
   return done(200, { hasSecret: true });
+}
+
+/** A saved key is enough to connect: adds each provider that has one and needs nothing else. Also run at start. */
+export function addSaved(service: FaradayService): void {
+  const secrets = new SecretStore(service.dataDir);
+  for (const entry of FREE_PROVIDERS) {
+    if (entry.handUseOnly || entry.baseUrlTemplate || !entry.defaultModel || !secrets.has(entry.id)) continue;
+    if (service.config.config.models.providers.some((provider) => provider.id === entry.id)) continue;
+    // A saved key stays saved when the provider cannot be added; Connect still offers to add it.
+    try {
+      addProvider(service.config, entry);
+    } catch {
+      continue;
+    }
+    service.audit("provider.add", `provider added: ${entry.id}`, {});
+  }
+}
+
+/** The models to pick from, once a key is saved. Listing costs nothing. OpenRouter also sells models, so only its free ones. */
+async function models(service: FaradayService, entry: FreeProvider): Promise<ProviderRouteResult> {
+  const provider = service.config.config.models.providers.find((item) => item.id === entry.id);
+  const key = provider ? (service.gateway.deps.keyFor?.(provider.secretId, provider.apiKeyEnv) ?? "") : "";
+  const listed = provider ? await listHostedModels(provider, key) : null;
+  const ids = (listed ?? []).map((model) => model.id).filter((id) => entry.id !== "openrouter" || /(:|\/)free$/.test(id));
+  return done(200, { current: provider?.model ?? entry.defaultModel, models: [...new Set([provider?.model ?? entry.defaultModel, ...ids].filter(Boolean))] });
 }
 
 // One tiny request to the provider. A 401 marks it "needs sign-in" until a new key is saved.
@@ -136,7 +163,10 @@ async function openRouterCallback(service: FaradayService, ctx: ProviderRouteCon
     { state: ctx.query.get("state") ?? "", code: ctx.query.get("code") ?? "" },
     {
       exchange: exchangeOpenRouterCode,
-      save: (key) => saveProviderKey(service.dataDir, service.config, "openrouter", key),
+      save: (key) => {
+        saveProviderKey(service.dataDir, service.config, "openrouter", key);
+        addSaved(service);
+      },
       now: new Date().toISOString(),
     },
   );

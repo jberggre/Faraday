@@ -1,21 +1,23 @@
-// Add-only migration of agents.json. Older installs froze each built-in role's tool list,
+// Migration of agents.json. Older installs froze each built-in role's tool list,
 // so tools added to the defaults later never reached them. agents.json stays a bare array
 // (older builds read it unchanged after a rollback). The defaults version lives in a separate
 // defaults-version.json: missing or invalid = 0, written only after a successful migration.
-// Each version adds only read-only tools, runs once per file, keeps a byte backup, and leaves
-// a migration note that can be acknowledged or undone.
+// Versions 1 to 3 add only read-only tools. Version 4 turns the roles into the team and version 5
+// gives an unedited Tech Lead memory search and subagents (both in fleet/teamMigration.ts).
+// Each version runs once per file, keeps a byte backup, and leaves a migration note that can be acknowledged or undone.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentRole } from "@faraday/protocol";
+import { planResearchTools, planTeamMigration, RESEARCH_VERSION, TEAM_VERSION } from "./fleet/teamMigration.ts";
 
-export const CURRENT_DEFAULTS_VERSION = 3;
+export const CURRENT_DEFAULTS_VERSION = 6;
 
 export const AGENTS_FILE = "agents.json";
 export const DEFAULTS_VERSION_FILE = "defaults-version.json";
 export const MIGRATION_NOTES_FILE = "migration-notes.json";
 
 // Only these tools may ever be added by the migration. No tool that writes without asking is listed here:
-// memory_add, remind, schedule_task and watch are asked about every time, whatever the access setting.
+// memory_add, remind, schedule_task, watch and mission are asked about every time, whatever the access setting.
 export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "fs_list",
   "fs_read",
@@ -30,6 +32,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "remind",
   "schedule_task",
   "watch",
+  "mission",
 ]);
 
 // Tools added per defaults version. Each one is applied only to built-in roles whose
@@ -38,6 +41,7 @@ export const DEFAULTS_MIGRATION_TOOLS: Readonly<Record<number, readonly string[]
   1: ["fs_outline", "fs_read_range"],
   2: ["memory_search", "memory_add", "remind", "schedule_task"],
   3: ["watch"],
+  6: ["mission"],
 };
 
 export interface AddedTools {
@@ -58,6 +62,8 @@ export interface DefaultsVersionState {
 export interface MigrationNote {
   version: number;
   added: AddedTools[];
+  /** What happened to the team itself, in words. */
+  changed?: string[];
   backupPath: string;
   acknowledged: boolean;
 }
@@ -152,7 +158,15 @@ export function runDefaultsMigration(
   now: Date = new Date(),
 ): MigrationResult | null {
   const plan = planDefaultsMigration(agents, fromVersion, builtins);
-  if (plan.added.length === 0) {
+  const team = fromVersion < TEAM_VERSION ? planTeamMigration(plan.agents, builtins) : { agents: plan.agents, changed: [] };
+  const research = fromVersion < RESEARCH_VERSION ? planResearchTools(team.agents, builtins) : { agents: team.agents, added: [] };
+  const added = [...plan.added];
+  for (const entry of research.added) {
+    const earlier = added.find((other) => other.role === entry.role);
+    if (earlier) earlier.tools.push(...entry.tools);
+    else added.push(entry);
+  }
+  if (added.length === 0 && team.changed.length === 0) {
     stampCurrent(configDir, false);
     return { agents: plan.agents, defaultsVersion: CURRENT_DEFAULTS_VERSION, note: null };
   }
@@ -166,19 +180,19 @@ export function runDefaultsMigration(
   }
 
   try {
-    writeFileSync(join(configDir, AGENTS_FILE), serializeAgents(plan.agents));
+    writeFileSync(join(configDir, AGENTS_FILE), serializeAgents(research.agents));
   } catch {
     return null;
   }
 
-  const note: MigrationNote = { version: CURRENT_DEFAULTS_VERSION, added: plan.added, backupPath, acknowledged: false };
+  const note: MigrationNote = { version: CURRENT_DEFAULTS_VERSION, added, ...(team.changed.length ? { changed: team.changed } : {}), backupPath, acknowledged: false };
   try {
     writeMigrationNote(configDir, note);
   } catch {
     // The migration itself succeeded; the note is best effort.
   }
   stampCurrent(configDir, false);
-  return { agents: plan.agents, defaultsVersion: CURRENT_DEFAULTS_VERSION, note };
+  return { agents: research.agents, defaultsVersion: CURRENT_DEFAULTS_VERSION, note };
 }
 
 function stampCurrent(configDir: string, undone: boolean): void {

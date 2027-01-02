@@ -25,6 +25,8 @@ import { DEFAULT_FAST_ENGINE, mergeFastEngine } from "./fastEngine.ts";
 import { mergeProfiles } from "./modelProfile.ts";
 import { mergeThinking } from "./thinking.ts";
 import { runPrivacyMigration } from "./privacyMigration.ts";
+import type { CardPatch } from "./fleet/cardView.ts";
+import { RequestError } from "./setup/controller.ts";
 
 export interface ConfigSnapshot {
   files: Record<string, string>;
@@ -93,7 +95,7 @@ export function defaultConfig(): FarConfig {
       localModel: "gemma4:12b",
       localThinking: {},
       fastEngine: { ...DEFAULT_FAST_ENGINE },
-      localContextWindow: 32_768,
+      localContextWindow: 65_536,
       localTimeoutMs: 180_000,
       hostedTimeoutMs: 120_000,
       providers: [
@@ -123,6 +125,8 @@ export function defaultConfig(): FarConfig {
     },
     spend: { monthlyCapUsd: 5, perRunCapUsd: 1 },
     channels: { telegramEnabled: false, ownerAllowlist: [] },
+    // Nothing is used without asking until the owner allows the provider.
+    auto: { allowed: [], reserve: 0.3, runsPer5h: 4 },
     harness: defaultHarness(),
     reach: { read: "computer", write: "ask", photos: false },
     preferences: defaultPreferences("standard"),
@@ -133,21 +137,23 @@ export function defaultAgents(): AgentRole[] {
   return [
     {
       id: "front-desk",
-      name: "Front Desk",
-      mandate: "Understand the request, choose the right route and hand work to the right role.",
+      name: "Assistant",
+      team: "everyday",
+      mandate: "Answer questions and handle files, mail, calendar and reminders. Hand building work to the right role.",
       modelRoute: "auto",
-      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "memory_search", "memory_add", "remind", "schedule_task", "watch", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "harness_monitor", "delegate"],
+      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "memory_search", "memory_add", "remind", "schedule_task", "watch", "mission", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "harness_monitor", "delegate"],
       skills: ["plan-first"],
       maxSteps: 6,
-      escalation: "builder",
+      escalation: "architect",
       jobs: ["quick answer", "triage"],
     },
     {
       id: "builder",
       name: "Builder",
+      team: "coding",
       mandate: "Make the smallest correct change, run the checks and show the evidence.",
       modelRoute: "auto",
-      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "subagent", "delegate", "fs_patch", "fs_edit_lines", "fs_write", "run_command", "run_check", "run_background", "process", "memory_search", "memory_add", "remind", "schedule_task", "watch", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "browser_check", "harness_monitor"],
+      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "subagent", "delegate", "fs_patch", "fs_edit_lines", "fs_write", "run_command", "run_check", "run_background", "process", "memory_search", "memory_add", "remind", "schedule_task", "watch", "mission", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "browser_check", "harness_monitor"],
       skills: ["plan-first", "verify-change"],
       maxSteps: 40,
       escalation: "architect",
@@ -155,19 +161,34 @@ export function defaultAgents(): AgentRole[] {
     },
     {
       id: "architect",
-      name: "Architect",
-      mandate: "Decide structure, find root causes and propose measured designs. It does not edit files.",
+      name: "Tech Lead",
+      team: "coding",
+      mandate: "Split big jobs, design and research, and unstick the Builder. It does not edit files.",
       modelRoute: "deep",
-      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "delegate"],
+      tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "web_fetch", "web_search", "update_plan", "ask_owner", "git_status", "git_diff", "git_log", "delegate", "memory_search", "subagent"],
       skills: ["design-review"],
       maxSteps: 10,
       escalation: "owner",
-      jobs: ["design", "plan"],
+      jobs: ["design", "plan", "research"],
+    },
+    {
+      id: "tester",
+      name: "Tester",
+      team: "coding",
+      runBy: "faraday",
+      mandate: "Run the project's own checks. No model is used.",
+      modelRoute: "auto",
+      tools: [],
+      skills: [],
+      maxSteps: 1,
+      escalation: "builder",
+      jobs: ["test"],
     },
     {
       id: "reviewer",
       name: "Reviewer",
-      mandate: "Review a change in a proven no-edit, no-shell state and report concrete risks.",
+      team: "coding",
+      mandate: "Compare the result with what was asked and report concrete risks, without editing or running anything.",
       modelRoute: "deep",
       tools: ["fs_list", "fs_read", "fs_read_range", "fs_outline", "fs_search", "git_status", "git_diff", "git_log"],
       skills: ["code-review"],
@@ -176,9 +197,23 @@ export function defaultAgents(): AgentRole[] {
       jobs: ["review"],
     },
     {
+      id: "release",
+      name: "Release",
+      team: "coding",
+      runBy: "faraday",
+      mandate: "Prepare the report, the undo and the git save. Publishing always asks. No model is used.",
+      modelRoute: "auto",
+      tools: [],
+      skills: [],
+      maxSteps: 1,
+      escalation: "owner",
+      jobs: ["release"],
+    },
+    {
       id: "vision",
-      name: "Vision",
-      mandate: "Read an image and describe only what is visible.",
+      name: "Picture Reader",
+      team: "everyday",
+      mandate: "Describe an attached picture for whoever has the job, saying only what is visible.",
       modelRoute: "fast",
       tools: ["fs_read"],
       skills: [],
@@ -186,23 +221,24 @@ export function defaultAgents(): AgentRole[] {
       escalation: "architect",
       jobs: ["image"],
     },
-    {
-      id: "indexer",
-      name: "Memory Indexer",
-      mandate: "Turn text into searchable facts and documents with sources.",
-      modelRoute: "fast",
-      tools: ["memory_search"],
-      skills: [],
-      maxSteps: 4,
-      escalation: "owner",
-      jobs: ["memory"],
-    },
   ];
 }
 
 export function agentsForJob(agents: AgentRole[], job: string): AgentRole[] {
   const match = agents.filter((agent) => agent.jobs.includes(job));
   return match.length > 0 ? match : agents.filter((agent) => agent.id === "builder");
+}
+
+/** A setting of the wrong kind is dropped, which for `allowed` means asking. */
+function mergeAuto(input: Partial<FarConfig["auto"]> | undefined, fallback: FarConfig["auto"]): FarConfig["auto"] {
+  const num = (value: unknown, low: number, high: number, other: number): number => (typeof value === "number" && value >= low && value <= high ? value : other);
+  return {
+    // Written only when on.
+    ...((input?.handsOffAll ?? fallback.handsOffAll) === true ? { handsOffAll: true } : {}),
+    allowed: Array.isArray(input?.allowed) ? [...new Set(input.allowed.filter((id): id is string => typeof id === "string" && id !== ""))] : fallback.allowed,
+    reserve: num(input?.reserve, 0, 1, fallback.reserve),
+    runsPer5h: Math.floor(num(input?.runsPer5h, 0, 100, fallback.runsPer5h)),
+  };
 }
 
 function mergeConfig(raw: unknown, fallback: FarConfig): FarConfig {
@@ -303,6 +339,7 @@ function mergeConfig(raw: unknown, fallback: FarConfig): FarConfig {
         : fallback.channels.ownerAllowlist,
     },
     harness: mergeHarness(input.harness, fallback.harness),
+    auto: mergeAuto(input.auto, fallback.auto),
     // A value that is not understood gets the stricter choice.
     reach: {
       read: input.reach?.read === undefined ? fallback.reach.read : input.reach.read === "computer" ? "computer" : "project",
@@ -538,6 +575,13 @@ export class ConfigStore {
     return next;
   }
 
+  updateAuto(patch: Partial<FarConfig["auto"]>): FarConfig["auto"] {
+    this.refresh();
+    this.config.auto = mergeAuto({ ...this.config.auto, ...patch }, this.config.auto);
+    this.save();
+    return this.config.auto;
+  }
+
   updatePrivacy(patch: { checks?: boolean; privateProjects?: string[]; keywords?: string[] }): FarConfig["privacy"] {
     this.refresh();
     if (typeof patch.checks === "boolean") {
@@ -659,6 +703,18 @@ export class ConfigStore {
     } catch {
       // Best effort; an unwritten stamp only means the file is checked again on the next load.
     }
+  }
+
+  /** Saves what a Fleet card says about its models. Nothing else about the role changes. */
+  saveRole(id: string, patch: CardPatch): AgentRole {
+    this.refresh();
+    const role = this.agents.find((agent) => agent.id === id);
+    if (!role) throw new RequestError(404, "There is no position by that name.");
+    const { cascade: _old, ...rest } = role;
+    const next: AgentRole = { ...rest, localTries: patch.localTries, whenUsedUp: patch.whenUsedUp, ...(patch.cascade ? { cascade: patch.cascade } : {}) };
+    this.agents = this.agents.map((agent) => (agent.id === id ? next : agent));
+    this.save();
+    return next;
   }
 
   snapshot(): ConfigSnapshot {

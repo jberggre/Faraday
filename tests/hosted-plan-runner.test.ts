@@ -65,6 +65,7 @@ function makeMockService(options: {
           checks: true,
           keywords: ["CONFIDENTIAL"],
         },
+        spend: { monthlyCapUsd: 20 },
       },
     },
     connections: { listHelpers: () => [] },
@@ -81,6 +82,8 @@ function makeMockService(options: {
       getWorkspace: () => workspace,
       createRun: () => undefined,
       updateRun: () => undefined,
+      sumModelCost: () => 0,
+      addMetric: () => undefined,
     },
     subagents: {
       delegateToHelper: async () => "helper-out",

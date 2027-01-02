@@ -18,6 +18,7 @@ const BUILT_IN: Array<[string, string]> = [
   ["review", "look for problems, change nothing"],
   ["research", "read and report"],
   ["build", "do it"],
+  ["model", "provider model: choose who answers"],
   ["new", "start a new chat"],
   ["stop", "stop the running job"],
   ["save", "name text: save text as a command of this project"],

@@ -10,7 +10,6 @@ import {
   plainEstimate,
   plansOffNote,
   planCardView,
-  providerOptions,
   shouldPollPlan,
   stateLabel,
   stepLines,
@@ -174,23 +173,14 @@ test("a five-step card reads without jargon words", () => {
   }
 });
 
-test("providerOptions includes local as This computer (local) and preserves unknown current values", () => {
-  const known = providerOptions("openrouter");
-  assert.deepEqual(known[0], { value: "local", label: "This computer (local)" });
-  assert.ok(known.some((option) => option.value === "gemini" && option.label === "Gemini CLI"));
-  assert.ok(known.some((option) => option.value === "agy" && option.label === "Antigravity (agy)"));
-  for (const id of ["claude", "codex", "groq", "cohere", "cloudflare"]) {
-    assert.ok(known.some((option) => option.value === id), `missing provider ${id}`);
-  }
-  assert.equal(known.filter((option) => option.value === "openrouter").length, 1);
-
-  const custom = providerOptions("custom-provider");
-  assert.deepEqual(custom[0], { value: "custom-provider", label: "custom-provider" });
-  assert.equal(custom.length, known.length + 1);
-  assert.ok(custom.some((option) => option.value === "local" && option.label === "This computer (local)"));
-});
-
 test("while a retry runs, the earlier Stopped message is not shown", () => {
   const view = planCardView({ ...plan(), state: "running" }, { status: "stopped", reason: "old" });
   assert.equal(view.lastRun, null);
+});
+
+test("once under way, the chat keeps one line with the step it is on", async () => {
+  const { planProgress } = await import("../apps/web/src/planCardModel.ts");
+  assert.equal(planProgress(plan()), null);
+  const running = { ...plan(), state: "running" as const };
+  assert.match(planProgress(running) ?? "", new RegExp(`^Step 1 of ${running.steps.length}: `));
 });

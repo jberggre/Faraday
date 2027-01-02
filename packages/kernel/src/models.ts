@@ -1,12 +1,16 @@
 // Model gateway: one streaming-shaped interface for local, hosted and demo models.
 // The demo model is deterministic and is always labelled "Demo".
 
+import { BrokenStream, isStream, readAnthropicStream, readOpenAiStream } from "./hostedStream.ts";
+import { FREE_PROVIDERS } from "./secrets/providerCatalog.ts";
 import { noteModelFacts, profileFor } from "./modelProfile.ts";
+import { TargetUnavailableError } from "./chatTarget.ts";
+import { listHostedModels } from "./hostedModels.ts";
 import { FastLocalAdapter, fastEngineFor, withOllama } from "./fastEngine.ts";
 import { THINKING_MAX_TOKENS, normalizeModelName, thinkingFor } from "./thinking.ts";
 import { assertMaySend, isLocalModel, noteOllamaModel } from "./reach.ts";
 import { showCapabilities } from "./setup/models.ts";
-import type { FarConfig, LocalModelTestResult, OllamaModelInfo, RouteExplanation, RouteName, Workspace } from "@faraday/protocol";
+import type { FarConfig, LocalModelTestResult, OllamaModelInfo, PickedTarget, RouteExplanation, RouteName, Workspace } from "@faraday/protocol";
 import { modelWindowFor } from "./context.ts";
 import type { SecretStore } from "./secrets/secretStore.ts";
 import { scrubSecrets } from "./secretScrub.ts";
@@ -143,6 +147,9 @@ export interface ModelAdapter {
 }
 
 export class ModelUnavailableError extends Error {
+  /** What a reply that failed part way had already used. */
+  spent?: { tokensIn: number; tokensOut: number; costUsd: number };
+
   constructor(message: string) {
     super(message);
     this.name = "ModelUnavailableError";
@@ -536,7 +543,7 @@ export class OllamaAdapter implements ModelAdapter {
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.model = model;
     this.thinkFor = options.thinkFor ?? [];
-    this.contextWindow = options.contextWindow ?? 32_768;
+    this.contextWindow = options.contextWindow ?? 65_536;
     this.timeoutMs = options.timeoutMs ?? 180_000;
   }
 
@@ -817,6 +824,26 @@ function reportProviderCall(observer: ProviderCallObserver | undefined, info: Pr
   }
 }
 
+/** A free tier costs nothing. OpenRouter also sells models, and only those it marks ":free" are free. */
+const isFree = (provider: string, model: string): boolean =>
+  FREE_PROVIDERS.some((entry) => entry.id === provider) && (provider !== "openrouter" || /(:|\/)free$/.test(model));
+
+const dollars = (provider: string, model: string, tokensIn: number, tokensOut: number, perIn: number, perOut: number): number =>
+  isFree(provider, model) ? 0 : Math.round(((tokensIn * perIn + tokensOut * perOut) / 1_000_000) * 10_000) / 10_000;
+
+/** Records what a reply that failed part way used, and the limit it hit, then says it failed. */
+function brokenReply(observer: ProviderCallObserver | undefined, provider: string, model: string, res: Response, sent: unknown, error: unknown, perIn: number, perOut: number, said: string): ModelUnavailableError {
+  const failed = new ModelUnavailableError(`${said}: ${error instanceof Error ? error.message : String(error)}`);
+  const heard = error instanceof BrokenStream ? error.heard : { tokensIn: undefined, chars: 0, limited: false };
+  const tokensIn = heard.tokensIn ?? Math.ceil(JSON.stringify(sent).length / 4);
+  const tokensOut = Math.ceil(heard.chars / 4);
+  const call = { providerId: provider, model, headers: res.headers };
+  reportProviderCall(observer, { ...call, status: res.status, tokensIn, tokensOut });
+  if (heard.limited) reportProviderCall(observer, { ...call, status: 429, errorText: failed.message });
+  failed.spent = { tokensIn, tokensOut, costUsd: dollars(provider, model, tokensIn, tokensOut, perIn, perOut) };
+  return failed;
+}
+
 export class OpenAiCompatibleAdapter implements ModelAdapter {
   readonly id: string;
   readonly model: string;
@@ -846,7 +873,7 @@ export class OpenAiCompatibleAdapter implements ModelAdapter {
     return this.apiKey().length > 0;
   }
 
-  async chat(request: ModelRequest, _onDelta?: (delta: string) => void): Promise<ModelResponse> {
+  async chat(request: ModelRequest, onDelta?: (delta: string) => void): Promise<ModelResponse> {
     assertMaySend(this, request.messages);
     if (needsSignInIds.has(this.id)) throw new ModelUnavailableError(`${this.id} needs sign-in`);
     const key = this.apiKey();
@@ -868,9 +895,9 @@ export class OpenAiCompatibleAdapter implements ModelAdapter {
       }
       return { role: m.role, content: m.content };
     });
-    let res: Response;
-    try {
-      res = await fetchWithRetry(
+    const ask = async (stream: boolean): Promise<Response> => {
+      try {
+        return await fetchWithRetry(
         `${this.baseUrl}/chat/completions`,
         {
           method: "POST",
@@ -884,13 +911,21 @@ export class OpenAiCompatibleAdapter implements ModelAdapter {
             })),
             temperature: 0.1,
             ...(request.maxTokens ? { max_tokens: request.maxTokens } : {}),
+            ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}),
           }),
         },
         request.timeoutMs ?? 120_000,
         request.signal,
-      );
-    } catch (error) {
-      throw new ModelUnavailableError(`Hosted request failed: ${error instanceof Error ? error.message : String(error)}`);
+        );
+      } catch (error) {
+        throw new ModelUnavailableError(`Hosted request failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    let res = await ask(onDelta !== undefined);
+    // Some servers refuse the request for a stream itself. Those are asked for the whole reply.
+    if (onDelta && (res.status === 400 || res.status === 422)) {
+      await res.body?.cancel().catch(() => undefined);
+      res = await ask(false);
     }
     if (res.status === 401) {
       await res.body?.cancel().catch(() => undefined);
@@ -902,7 +937,11 @@ export class OpenAiCompatibleAdapter implements ModelAdapter {
       reportProviderCall(this.observer, { providerId: this.id, model: this.model, status: res.status, headers: res.headers, errorText });
       throw new ModelUnavailableError(`Hosted provider returned HTTP ${res.status}`);
     }
-    const data = (await res.json()) as {
+    const data = (onDelta && isStream(res)
+      ? await readOpenAiStream(res, onDelta).catch((error: unknown) => {
+          throw brokenReply(this.observer, this.id, this.model, res, messages, error, 2.5, 10, "Hosted request failed");
+        })
+      : await res.json()) as {
       id?: string;
       choices?: Array<{ finish_reason?: string | null; message?: { content?: string | null; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> } }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -918,8 +957,9 @@ export class OpenAiCompatibleAdapter implements ModelAdapter {
       }
       return { id: raw.id ?? `hosted_call_${index}`, name: raw.function?.name ?? "unknown", arguments: args };
     });
-    const tokensIn = data.usage?.prompt_tokens ?? 0;
-    const tokensOut = data.usage?.completion_tokens ?? 0;
+    // A stream may end without saying what it used; a rough count then keeps the spending cap working.
+    const tokensIn = data.usage?.prompt_tokens ?? (onDelta ? Math.ceil(JSON.stringify(messages).length / 4) : 0);
+    const tokensOut = data.usage?.completion_tokens ?? (onDelta ? Math.ceil((message?.content ?? "").length / 4) : 0);
     reportProviderCall(this.observer, { providerId: this.id, model: this.model, status: res.status, headers: res.headers, responseId: data.id, tokensIn, tokensOut });
     return {
       text: message?.content ?? "",
@@ -928,7 +968,7 @@ export class OpenAiCompatibleAdapter implements ModelAdapter {
       kind: "hosted",
       tokensIn,
       tokensOut,
-      costUsd: Math.round(((tokensIn * 2.5 + tokensOut * 10) / 1_000_000) * 10_000) / 10_000,
+      costUsd: dollars(this.id, this.model, tokensIn, tokensOut, 2.5, 10),
       truncated,
     };
   }
@@ -1016,7 +1056,7 @@ export class AnthropicAdapter implements ModelAdapter {
     return this.apiKey().length > 0;
   }
 
-  async chat(request: ModelRequest, _onDelta?: (delta: string) => void): Promise<ModelResponse> {
+  async chat(request: ModelRequest, onDelta?: (delta: string) => void): Promise<ModelResponse> {
     assertMaySend(this, request.messages);
     if (needsSignInIds.has(this.id)) throw new ModelUnavailableError(`${this.id} needs sign-in`);
     const key = this.apiKey();
@@ -1025,9 +1065,10 @@ export class AnthropicAdapter implements ModelAdapter {
     const messages = anthropicMessages(request.messages);
     const body: Record<string, unknown> = {
       model: this.model,
-      max_tokens: 8192,
+      max_tokens: request.maxTokens ?? 8192,
       system,
       messages,
+      ...(onDelta ? { stream: true } : {}),
     };
     if (request.tools.length > 0) {
       body.tools = request.tools.map((tool) => ({
@@ -1060,7 +1101,11 @@ export class AnthropicAdapter implements ModelAdapter {
       reportProviderCall(this.observer, { providerId: this.id, model: this.model, status: res.status, headers: res.headers, errorText });
       throw new ModelUnavailableError(`Anthropic returned HTTP ${res.status}`);
     }
-    const data = (await res.json()) as {
+    const data = (onDelta && isStream(res)
+      ? await readAnthropicStream(res, onDelta).catch((error: unknown) => {
+          throw brokenReply(this.observer, this.id, this.model, res, body, error, 3, 15, "Anthropic request failed");
+        })
+      : await res.json()) as {
       id?: string;
       content?: AnthropicBlock[];
       stop_reason?: string | null;
@@ -1085,7 +1130,7 @@ export class AnthropicAdapter implements ModelAdapter {
       kind: "hosted",
       tokensIn,
       tokensOut,
-      costUsd: Math.round(((tokensIn * 3 + tokensOut * 15) / 1_000_000) * 10_000) / 10_000,
+      costUsd: dollars(this.id, this.model, tokensIn, tokensOut, 3, 15),
       truncated: data.stop_reason === "max_tokens",
     };
   }
@@ -1155,13 +1200,54 @@ export class ModelGateway {
     this.localProbe = null;
   }
 
-  private hostedAdapters(): ModelAdapter[] {
+  private hostedAdapter(provider: FarConfig["models"]["providers"][number], model = provider.model): ModelAdapter {
     const observer = this.deps.onProviderCall;
-    return this.deps.config.models.providers.map((provider) =>
-      provider.kind === "anthropic"
-        ? new AnthropicAdapter(provider.id, provider.baseUrl, provider.model, provider.apiKeyEnv, provider.secretId, this.deps.keyFor ?? envKeyLookup, observer)
-        : new OpenAiCompatibleAdapter(provider.id, provider.baseUrl, provider.model, provider.apiKeyEnv, provider.secretId, this.deps.keyFor ?? envKeyLookup, observer),
-    );
+    return provider.kind === "anthropic"
+      ? new AnthropicAdapter(provider.id, provider.baseUrl, model, provider.apiKeyEnv, provider.secretId, this.deps.keyFor ?? envKeyLookup, observer)
+      : new OpenAiCompatibleAdapter(provider.id, provider.baseUrl, model, provider.apiKeyEnv, provider.secretId, this.deps.keyFor ?? envKeyLookup, observer);
+  }
+
+  private hostedAdapters(): ModelAdapter[] {
+    return this.deps.config.models.providers.map((provider) => this.hostedAdapter(provider));
+  }
+
+  /** True when a picked target keeps the text on this computer. A provider reached by key never counts, wherever it is. */
+  targetStaysHere(target: PickedTarget): boolean {
+    return target.provider === "ollama" && isLocalModel({ kind: "local", model: target.model, baseUrl: this.deps.config.models.ollamaUrl });
+  }
+
+  /**
+   * The picked provider and model, or TargetUnavailableError: nothing else is tried. The adapter and `modelWindow` carry
+   * that model's own room: its profile, else what its engine says, else the setting that already applies.
+   */
+  async resolveTarget(target: PickedTarget, privateMode: boolean): Promise<ResolvedModel> {
+    const models = this.deps.config.models;
+    const unavailable = (why: string) => new TargetUnavailableError(target, why);
+    const online = () => unavailable(`${target.model} runs online, and this chat stays on this computer. Nothing was sent. Pick a model on this computer, or start a new chat.`);
+    let adapter: ModelAdapter;
+    let modelWindow: number | undefined;
+    if (target.provider === "ollama") {
+      const main = normalizeModelName(target.model) === normalizeModelName(models.localModel);
+      const build = (): ModelAdapter => main ? mainLocalAdapter(models) : new OllamaAdapter(models.ollamaUrl, target.model, { thinkFor: thinkingFor(models, target.model), contextWindow: profileFor(models, target.model).contextWindow ?? models.localContextWindow, timeoutMs: models.localTimeoutMs });
+      if (privateMode && !this.targetStaysHere(target)) throw online();
+      if (!(await build().available())) throw unavailable(`${target.model} is not ready on this computer. Start Ollama, or pick another model.`);
+      // Asking told what the model is, so its settings are read again.
+      adapter = build();
+      if (privateMode && !isLocalModel(adapter)) throw online();
+      modelWindow = adapter.contextWindow ?? models.localContextWindow;
+    } else {
+      if (privateMode) throw online();
+      const provider = models.providers.find((p) => p.id === target.provider);
+      if (!provider) throw unavailable(`${target.model} cannot be used: no provider called ${target.provider} is set up.`);
+      adapter = this.hostedAdapter(provider, target.model);
+      if (!(await adapter.available())) throw unavailable(`${target.model} cannot be used: ${provider.label} has no working key. Save one on the Connect page.`);
+      const listed = await listHostedModels(provider, (this.deps.keyFor ?? envKeyLookup)(provider.secretId, provider.apiKeyEnv));
+      const known = profileFor(models, target.model).contextWindow ?? listed?.find((model) => model.id === target.model)?.contextWindow;
+      if (known) adapter.contextWindow = known;
+      modelWindow = known ?? modelWindowFor(target.model);
+    }
+    const local = isLocalModel(adapter);
+    return { adapter, modelWindow, explanation: { route: privateMode ? "private" : "auto", chosen: adapter.model, kind: adapter.kind, reason: `You picked ${target.model} for this chat.`, private: local } };
   }
 
   /** `prefer` names a local model to use on the private route, whatever the owner's main model is. Without it installed, the main one is used. */

@@ -1,7 +1,9 @@
+import { addGoal, goalsFile, listGoals, removeGoal, updateGoal } from "./goals.ts";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, statfsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { clampText, nowUnix } from "@faraday/protocol";
+import type { Goal } from "@faraday/protocol";
 import type { BenchmarkReport, HealthReport, JobRecord } from "@faraday/protocol";
 import { probeSandbox, sandboxFix, sysInfo } from "@faraday/sys";
 import { ConfigStore } from "./config.ts";
@@ -289,16 +291,10 @@ export async function health(ctx: OpsContext): Promise<HealthReport> {
   return { ok: checks.every((c) => c.ok), checks };
 }
 
-export function readGoals(ctx: OpsContext): { path: string; exists: boolean; text: string } {
-  const candidates = [process.env.FARADAY_GOALS_FILE, join(ctx.dataDir, "FARADAY-GOALS.md"), join(process.cwd(), "FARADAY-GOALS.md")].filter(
-    (p): p is string => Boolean(p),
-  );
-  for (const path of candidates) {
-    if (existsSync(path)) {
-      return { path, exists: true, text: readFileSync(path, "utf8") };
-    }
-  }
-  return { path: candidates[1] ?? join(ctx.dataDir, "FARADAY-GOALS.md"), exists: false, text: "" };
+export function readGoals(ctx: OpsContext): { path: string; exists: boolean; text: string; goals: Goal[] } {
+  const goals = listGoals(ctx.store, ctx.dataDir);
+  const text = goals.map((goal) => `- [${goal.done ? "x" : " "}] ${goal.text}`).join("\n");
+  return { path: goalsFile(ctx.dataDir), exists: goals.length > 0, text, goals };
 }
 
 export function brief(ctx: OpsContext): { generatedAt: number; lines: Array<{ label: string; text: string }> } {
@@ -364,7 +360,7 @@ export function startMonitorRun(ctx: OpsContext, job: JobRecord): TurnHandle {
     startedAt: nowUnix(),
   };
   ctx.store.createRun(run);
-  ctx.emitEvent(session.id, runId, "turn.started", { prompt: job.prompt, mode: "ask", access: "ask", route: "private" });
+  ctx.emitEvent(session.id, runId, "turn.started", { prompt: job.prompt, mode: "ask", access: "ask", route: "private", unattended: true });
   ctx.store.updateJob(job.id, { lastRunAt: nowUnix(), lastStatus: "running", lastSessionId: session.id });
   ctx.audit("job.run", `Started monitor job "${job.title}"`, { sessionId: session.id, runId });
   void (async () => {
@@ -408,6 +404,9 @@ export function createOpsApi(ctx: OpsContext) {
     monitorReport: bindCtx(ctx, monitorReport),
     health: bindCtx(ctx, health),
     readGoals: bindCtx(ctx, readGoals),
+    addGoal: (text: string) => addGoal(ctx.store, ctx.dataDir, text),
+    updateGoal: (id: string, patch: { text?: unknown; done?: unknown }) => updateGoal(ctx.store, ctx.dataDir, id, patch),
+    removeGoal: (id: string) => removeGoal(ctx.store, ctx.dataDir, id),
     brief: bindCtx(ctx, brief),
     startMonitorRun: bindCtx(ctx, startMonitorRun),
   };

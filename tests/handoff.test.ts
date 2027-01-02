@@ -15,16 +15,21 @@ case "$2" in *proof.txt*) echo READY; exit 0 ;; esac
 ${work}
 `;
 
-async function setup(t: import("node:test").TestContext, work = "echo 'Looked. Nothing to report.'") {
+async function setup(t: import("node:test").TestContext, work = "echo 'Looked. Nothing to report.'", also: string[] = [], system = true) {
   const tmp = tempDir();
   const home = join(tmp.dir, "home");
   const bin = join(home, ".local", "bin");
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(bin, "claude"), stand(work));
   chmodSync(join(bin, "claude"), 0o755);
+  for (const name of also) {
+    writeFileSync(join(bin, name), stand(work));
+    chmodSync(join(bin, name), 0o755);
+  }
   const before = { HOME: process.env.HOME, PATH: process.env.PATH };
   process.env.HOME = home;
-  process.env.PATH = `${bin}:/usr/bin:/bin`;
+  // Without the system folders, a real helper installed on the computer running the test is not seen.
+  process.env.PATH = system ? `${bin}:/usr/bin:/bin` : bin;
   const fixture = copyFixture();
   const env = await makeService();
   t.after(() => {
@@ -75,7 +80,20 @@ test("a run that used all its steps gets an offer that says what would be sent a
   assert.equal(offer.mode, "build");
   assert.match(offer.prompt, /Fix add\(\)/);
   assert.match(offer.prompt, /did not change it/);
-  assert.deepEqual(offer.helpers.map((h) => [h.id, h.ready, h.need]), [["claude", false, "check"], ["agy", false, "install"]]);
+});
+
+const offered = (helpers: Array<{ id: string; ready: boolean; need: string | null }>) => helpers.map((h) => [h.id, h.ready, h.need]);
+
+test("Claude and Antigravity are always offered, the other helpers only once installed", async (t) => {
+  const original = { HOME: process.env.HOME, PATH: process.env.PATH };
+  const bare = await setup(t, undefined, [], false);
+  pastRun(bare);
+  assert.deepEqual(offered((await handoffOffer(bare.service, bare.session.id)).offer!.helpers), [["claude", false, "check"], ["agy", false, "install"]]);
+  const more = await setup(t, undefined, ["codex", "opencode"], false);
+  // Registered last, so it runs after both setups have put back what they found.
+  t.after(() => Object.assign(process.env, original));
+  pastRun(more);
+  assert.deepEqual(offered((await handoffOffer(more.service, more.session.id)).offer!.helpers), [["claude", false, "check"], ["agy", false, "install"], ["codex", false, "check"], ["opencode", false, "check"]]);
 });
 
 test("the other signs: stuck, repeating, too big for a reply, out of time, and the owner asking", async (t) => {

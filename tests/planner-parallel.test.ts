@@ -120,17 +120,16 @@ async function setup(t: import("node:test").TestContext) {
 const builds = (plan: Json): Json[] => plan.steps.filter((s: Json) => s.kind === "build");
 const span = (text: string) => /start=(\d+) end=(\d+)/.exec(text)!.slice(1).map(BigInt);
 
-test("independent parts go to both providers and run at the same time, each checked by the other", async (t) => {
+test("independent parts go to both providers and run at the same time, with one check of the whole job", async (t) => {
   const env = await setup(t);
   const got = await env.run([{ id: "s1", title: "write one slow" }, { id: "s2", title: "write two slow" }]);
   assert.equal(got.lastRun.status, "ran", got.lastRun.reason);
   assert.equal(got.lastRun.reason, "the result was not tested: this project declares no test command");
   assert.deepEqual(new Set(builds(got.plan).map((s) => s.provider)), new Set(["claude", "agy"]));
-  for (const step of builds(got.plan)) {
-    const check = got.plan.steps.find((s: Json) => s.id === `${step.id}-verify`);
-    assert.ok(check, "every build is checked");
-    assert.notEqual(check.provider, step.provider);
-  }
+  const checks = got.plan.steps.filter((s: Json) => s.kind === "review");
+  assert.deepEqual(checks.map((s: Json) => [s.id, s.dependsOn]), [["job-verify", ["s1", "s2"]]]);
+  assert.notEqual(checks[0].provider, builds(got.plan).at(-1)!.provider);
+  assert.ok(got.plan.done["job-verify"]);
   assert.equal(env.read("one.txt"), "one\n");
   assert.equal(env.read("two.txt"), "two\n");
   const [a, b] = [span(got.plan.done.s1), span(got.plan.done.s2)];
@@ -179,7 +178,7 @@ test("a helper that only says it is done is not believed", async (t) => {
 
 test("a review that finds the work wrong stops the plan, and the retry runs that build again", async (t) => {
   const env = await setup(t);
-  const got = await env.run([{ id: "s1", title: "do wrong work" }]);
+  const got = await env.run([{ id: "s1", title: "do wrong work on sign-in" }]);
   assert.equal(got.lastRun.status, "stopped");
   assert.match(got.lastRun.reason, /the review says the work is not done: a file still says BAD/);
   assert.equal(got.plan.done?.s1, undefined);
@@ -277,7 +276,7 @@ test("a local part whose report may go to a helper reads no saved facts", async 
 
 test("a check that gives no verdict twice is shown as not checked and can be run again", async (t) => {
   const env = await setup(t);
-  const got = await env.run([{ id: "s1", title: "write one, no verdict" }]);
+  const got = await env.run([{ id: "s1", title: "write one for sign-in, no verdict" }]);
   assert.equal(got.lastRun.status, "ran");
   assert.deepEqual(got.lastRun.unchecked, ["s1-verify"]);
   assert.equal(got.plan.done["s1-verify"], undefined);
@@ -293,7 +292,7 @@ test("a check that gives no verdict twice is shown as not checked and can be run
 
 test("a check that gives its verdict the second time counts", async (t) => {
   const env = await setup(t);
-  const got = await env.run([{ id: "s1", title: "write one, shy verdict" }]);
+  const got = await env.run([{ id: "s1", title: "write one for sign-in, shy verdict" }]);
   assert.equal(got.lastRun.status, "ran", got.lastRun.reason);
   assert.equal(got.lastRun.unchecked, undefined);
   assert.equal(got.lastRun.reason, "the result was not tested: this project declares no test command");

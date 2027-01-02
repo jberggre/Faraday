@@ -15,14 +15,14 @@ const NOW = "2026-12-20T12:00:00.000Z";
 const TWO_STEPS = JSON.stringify({
   steps: [
     { id: "s1", title: "Summarize this", kind: "research", dependsOn: [] },
-    { id: "s2", title: "Build a function", kind: "build", dependsOn: ["s1"] },
+    { id: "s2", title: "Build the sign-in function", kind: "build", dependsOn: ["s1"] },
   ],
 });
 
 type Calls = { helper: string[]; local: string[] };
 
-// Gemini is blocked in the helper registry, so the ready pooled helpers here are agy and copilot.
-function setup(reply = TWO_STEPS, ready = ["agy", "copilot"]) {
+// Gemini is blocked in the helper registry. agy and claude can both research, build and review.
+function setup(reply = TWO_STEPS, ready = ["agy", "claude"]) {
   const db = new DatabaseSync(":memory:");
   migrateLedger(db);
   seedRoutingConfig(db, NOW);
@@ -62,17 +62,17 @@ test("a task becomes a proposed plan routed over ready providers, with a verify 
   assert.deepEqual(plan.steps.map((s) => s.id), ["s1", "s2", "s2-verify"]);
   const build = plan.steps[1];
   const verify = plan.steps[2];
-  assert.ok(["agy", "copilot"].includes(build.provider));
-  assert.ok(["agy", "copilot"].includes(verify.provider));
+  assert.ok(["agy", "claude"].includes(build.provider));
+  assert.ok(["agy", "claude"].includes(verify.provider));
   assert.notEqual(verify.provider, build.provider);
   assert.deepEqual(calls, { helper: [], local: [] }, "nothing runs before approval");
   assert.equal(holds(db, plan.id), 3);
 });
 
 test("a provider that is not ready is never chosen", async () => {
-  const { service } = setup(TWO_STEPS, ["copilot", "gemini"]);
+  const { service } = setup(TWO_STEPS, ["claude", "gemini"]);
   const plan = await service.create(input(), NOW);
-  assert.ok(plan.steps.every((s) => s.provider === "copilot"), "gemini is blocked and agy is not ready");
+  assert.ok(plan.steps.every((s) => s.provider === "claude"), "gemini is blocked and agy is not ready");
   assert.match(plan.droppedVerify ?? "", /s2/);
 });
 
@@ -113,7 +113,7 @@ test("a private plan cannot be edited onto an outside provider, and unknown prov
 test("an owner's provider choice runs without asking again while it still has room", async () => {
   const { service, calls } = setup();
   const plan = await service.create(input(), NOW);
-  const other = plan.steps[0].provider === "agy" ? "copilot" : "agy";
+  const other = plan.steps[0].provider === "agy" ? "claude" : "agy";
   service.editStep(plan.id, "s1", { provider: other }, NOW);
   const result = await service.approve(plan.id, NOW).dispatch;
   assert.equal(result.status, "ran");
@@ -138,14 +138,14 @@ test("a changed route at dispatch sends the plan back for approval and runs noth
 });
 
 test("the re-check leaves out the plan's own holds, so a tight pool it filled still matches", async () => {
-  const { db, ledger, service, calls } = setup(TWO_STEPS, ["copilot"]);
+  const { db, ledger, service, calls } = setup(TWO_STEPS, ["claude"]);
   db.prepare(
     `INSERT INTO pool_window (id, pool_id, name, unit, limit_value, limit_source, anchor_kind, length_ms)
-     VALUES ('tight', 'pool-copilot-free', 'tight', 'requests', 2, 'manual', 'fixed', NULL)`,
+     VALUES ('tight', 'pool-claude-plan', 'tight', 'requests', 2, 'manual', 'fixed', NULL)`,
   ).run();
   ledger.openWindowInstance("tight", "2026-12-20T00:00:00.000Z", "2026-12-21T00:00:00.000Z");
   const plan = await service.create(input(), NOW);
-  assert.deepEqual(plan.steps.map((s) => s.provider), ["copilot", "copilot"], "the two holds fill the pool");
+  assert.deepEqual(plan.steps.map((s) => s.provider), ["claude", "claude"], "the two holds fill the pool");
   const result = await service.approve(plan.id, NOW).dispatch;
   assert.equal(result.status, "ran");
   assert.equal(calls.helper.length, 2);
@@ -154,7 +154,7 @@ test("the re-check leaves out the plan's own holds, so a tight pool it filled st
 test("editStep releases the old hold, updates reservedUnits and model, and re-reserves for the new provider", async () => {
   const { db, service } = setup();
   const plan = await service.create(input(), NOW);
-  const other = plan.steps[0].provider === "agy" ? "copilot" : "agy";
+  const other = plan.steps[0].provider === "agy" ? "claude" : "agy";
   const edited = service.editStep(plan.id, "s1", { provider: other }, NOW);
   const s1 = edited.steps.find((s) => s.id === "s1")!;
   assert.equal(s1.provider, other);
@@ -247,18 +247,26 @@ test("a helper failure that reads as a usage limit becomes a limit outcome", asy
 });
 
 test("a step the gates refuse is not charged to its provider", async () => {
-  const gui = JSON.stringify({
-    steps: [{ id: "s1", title: "Read the page", kind: "gui", dependsOn: [], gui: { apps: ["firefox"], hostnames: ["example.com"], actions: ["read"] } }],
-  });
-  const { db, service, calls } = setup(gui);
+  const oneStep = JSON.stringify({ steps: [{ id: "s1", title: "Read the notes", kind: "research", dependsOn: [] }] });
+  const { db, service, calls, runners } = setup(oneStep);
   const plan = await service.create(input(), NOW);
-  assert.notEqual(plan.steps[0].provider, "local", "the gui step is routed to a provider");
+  assert.notEqual(plan.steps[0].provider, "local", "the step is routed to a provider");
+  runners.autonomyStopped = () => true;
   const result = await service.approve(plan.id, NOW).dispatch;
   assert.equal(result.status, "stopped");
-  assert.match(result.reason ?? "", /desktop control is not connected yet/);
+  assert.match(result.reason ?? "", /STOP switch/);
   assert.deepEqual(calls.helper, []);
   const used = db.prepare("SELECT COALESCE(SUM(requests), 0) AS n FROM usage_event WHERE idem_key = ?").get(`${plan.id}:s1`) as { n: number };
   assert.equal(used.n, 0);
+});
+
+test("a gui step is offered to no helper, because none of them does that work", async () => {
+  const gui = JSON.stringify({
+    steps: [{ id: "s1", title: "Read the page", kind: "gui", dependsOn: [], gui: { apps: ["firefox"], hostnames: ["example.com"], actions: ["read"] } }],
+  });
+  const { service } = setup(gui);
+  const plan = await service.create(input(), NOW);
+  assert.equal(plan.steps[0].provider, "local");
 });
 
 test("lastRun with a LocalOffer survives creating a fresh PlanService on the same DB", async () => {

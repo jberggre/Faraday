@@ -23,6 +23,10 @@ interface HandoffOffer {
   mode: "build" | "review" | "plan" | "research";
   helpers: HandoffHelper[];
   confined: boolean;
+  /** Records and documents, left out unless ticked. */
+  dataFiles: string[];
+  /** Files written from the owner's own files, also left out unless ticked. */
+  heldFiles: string[];
 }
 
 interface HandoffReply {
@@ -63,6 +67,7 @@ export function HandoffCard({
   const [helperId, setHelperId] = useState("");
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
+  const [include, setInclude] = useState<string[]>([]);
   const [asking, setAsking] = useState(false);
   // Counts the requests, so a response for an older chat or an older press is ignored.
   const seq = useRef(0);
@@ -74,6 +79,7 @@ export function HandoffCard({
 
   const showOffer = (next: HandoffOffer) => {
     setOffer(next);
+    setInclude([]);
     setPrompt(next.prompt);
     setHelperId(next.helpers.find((helper) => helper.ready)?.id ?? "");
   };
@@ -128,6 +134,7 @@ export function HandoffCard({
         helperId: helper.id,
         prompt,
         confined: current.confined,
+        include,
       });
       dismiss(current.runId);
       notify(`Sent to ${helper.name}.`, "ok");
@@ -201,6 +208,20 @@ export function HandoffCard({
           ? "Its changes to text files are made in your project, and Revert run in the side panel undoes them."
           : "It only reads and reports. Nothing is changed."}
       </p>
+
+      {[
+        { legend: "Records and documents stay here unless you tick them", files: offer.dataFiles },
+        { legend: "Written from your own files, so these stay here unless you tick them", files: offer.heldFiles },
+      ].map(({ legend, files }) => files.length > 0 && (
+        <fieldset key={legend} className="fa-field">
+          <legend>{legend}</legend>
+          {files.map((file) => (
+            <label key={file} className="fa-small-note" style={{ display: "block" }}>
+              <input type="checkbox" checked={include.includes(file)} disabled={sending} onChange={(event) => setInclude((list) => (event.target.checked ? [...list, file] : list.filter((each) => each !== file)))} /> {file}
+            </label>
+          ))}
+        </fieldset>
+      ))}
 
       <label className="fa-field">
         <span>What will be sent</span>

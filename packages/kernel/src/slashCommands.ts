@@ -14,7 +14,7 @@ export const COMMAND_MAX_CHARS = 4_000;
 const COMMANDS_MAX = 50;
 /** Commands that send what follows them in one mode, for that message only. */
 export const MODE_COMMANDS: readonly RunMode[] = ["plan", "ask", "review", "research", "build"];
-const RESERVED = new Set<string>([...MODE_COMMANDS, "help", "new", "stop", "save", "continue"]);
+const RESERVED = new Set<string>([...MODE_COMMANDS, "help", "model", "new", "stop", "save", "continue"]);
 const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const TYPED = /^\/([a-z][a-z0-9-]{0,31})(?=\s|$)/i;
 

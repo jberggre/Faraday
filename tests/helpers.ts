@@ -1,6 +1,7 @@
 import { chmodSync, cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TEST_COPY_MARK } from "../packages/protocol/src/index.ts";
 import { FaradayService } from "../packages/kernel/src/index.ts";
 
 export function tempDir(prefix = "faraday-v2-test-"): { dir: string; cleanup: () => void } {
@@ -16,6 +17,8 @@ export function copyFixture(): { dir: string; cleanup: () => void } {
 
 export async function makeService(browser?: ConstructorParameters<typeof FaradayService>[0]["browser"], keyring?: ConstructorParameters<typeof FaradayService>[0]["keyring"]): Promise<{ service: FaradayService; dataDir: string; cleanup: () => void }> {
   const tmp = tempDir();
+  // Marks this test copy of Faraday, so the file scan of a real install leaves it alone wherever it lands.
+  writeFileSync(join(tmp.dir, TEST_COPY_MARK), "");
   const service = new FaradayService({ dataDir: join(tmp.dir, "data"), seedSample: false, startScheduler: false, browser, keyring });
   await service.init();
   return {

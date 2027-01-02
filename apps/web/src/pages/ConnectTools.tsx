@@ -34,7 +34,7 @@ export function ConnectToolsPanel({
   const [delegatePrompt, setDelegatePrompt] = useState("");
   const [delegateBusy, setDelegateBusy] = useState(false);
   const [delegateResult, setDelegateResult] = useState("");
-  const usableHelpers = state.helpers.filter(isConnectedHelper);
+  const usableHelpers = state.helpers.filter((helper) => isConnectedHelper(helper) && !helper.cannotRun);
   const installedHelpers = state.helpers.filter((helper) => helperDisplayState(helper) !== "hidden");
   const chosenHelperId = delegateHelperId || usableHelpers[0]?.id || "";
   const chosenWorkspaceId = delegateWorkspaceId || state.workspaces[0]?.id || "";

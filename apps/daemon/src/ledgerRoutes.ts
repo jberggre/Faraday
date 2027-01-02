@@ -28,6 +28,7 @@ export interface LedgerPoolView {
   windows: LedgerWindowView[];
   lastEventAt: string | null;
   link: PoolLink;
+  providers: string[];
 }
 
 export interface PoolLink {
@@ -212,6 +213,8 @@ function linkOf(service: LedgerService, members: string[]): PoolLink | null {
   const states = members.map((m) => service.helperState?.(m) ?? "not_installed");
   if (states.includes("connected")) return { state: "ready", label: "Connected", connect: null };
   if (states.includes("needs_login")) return { state: "unchecked", label: "Needs sign-in", connect: "marketplace" };
+  // Freebuff has no test and is left out of the helper list and its counts, so the row says why.
+  if (states.includes("installed") && members.includes("freebuff")) return { state: "unchecked", label: "Installed. You run it by hand, so it is not counted as a helper", connect: "marketplace" };
   if (states.includes("installed")) return { state: "unchecked", label: "Installed, not tested yet", connect: "marketplace" };
   const off = { state: "off", label: "Not connected" } as const;
   if (members.includes("openrouter")) return { ...off, connect: "provider" };
@@ -231,14 +234,14 @@ function listPools(service: LedgerService, now: string): LedgerPoolView[] {
     return rows.flatMap((row) => {
       const members = handle.prepare("SELECT provider FROM pool_member WHERE pool_id = ?").all(row.id) as Array<{ provider: string }>;
       const link = linkOf(service, members.map((m) => m.provider));
-      return link ? [viewOf(handle, row, at, link)] : [];
+      return link ? [{ ...viewOf(handle, row, at, link), providers: members.map((m) => m.provider) }] : [];
     });
   } finally {
     db?.close();
   }
 }
 
-function viewOf(db: DatabaseSync, row: PoolRow, at: string, link: PoolLink): LedgerPoolView {
+function viewOf(db: DatabaseSync, row: PoolRow, at: string, link: PoolLink): Omit<LedgerPoolView, "providers"> {
   const read = readPool(db, row, at);
   const windows = read.windows.map((w) => ({
     name: w.state.name,

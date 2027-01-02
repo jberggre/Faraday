@@ -16,6 +16,7 @@ import type {
 } from "@faraday/protocol";
 import { FULL_ACCESS_PHRASE, newId, nowUnix, resolveRunDefaults } from "@faraday/protocol";
 import type { ConfigStore } from "./config.ts";
+import { clockText, isTurnTimeout, ownerQuestion, parseHours, waitForHours, waitForLimit } from "./runnerWait.ts";
 import { isStepLimitError } from "./stepLimit.ts";
 import type { Store } from "./store.ts";
 
@@ -42,6 +43,8 @@ export interface RunnerDeps {
     options?: { autonomous?: boolean },
   ) => RunnerTurnHandle;
   waitForRun: (runId: string) => Promise<RunnerTurnResult>;
+  /** A task reported that its job is complete. */
+  succeeded?: (sessionId: string, runId: string | undefined) => void;
   audit: (kind: string, summary: string, options?: { sessionId?: string; runId?: string; data?: Record<string, unknown> }) => void;
   emit: (sessionId: string, runId: string | undefined, type: "runner.created" | "runner.updated" | "runner.turn" | "runner.checkin" | "runner.finished" | "runner.failed" | "runner.stopped", data: Record<string, unknown>) => void;
   autonomyState: () => AutonomyState;
@@ -66,7 +69,10 @@ export interface RunnerCreateInput {
   schedule?: unknown;
   budgetTokens?: number;
   budgetUsd?: number;
+  hours?: string;
 }
+
+const TIMED_OUT = "The turn ran out of time before it reported.";
 
 function clampInt(value: unknown, low: number, high: number, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(low, Math.min(high, Math.floor(value))) : fallback;
@@ -92,6 +98,8 @@ function nextRunFor(schedule: JobSchedule, from: number): number | undefined {
 export class RunnerManager {
   private readonly deps: RunnerDeps;
   private readonly active = new Set<string>();
+  /** Only the daemon wakes waiting jobs: a terminal that closed again would leave one half done. */
+  private wakes = false;
 
   constructor(deps: RunnerDeps) {
     this.deps = deps;
@@ -117,6 +125,7 @@ export class RunnerManager {
     const defaults = resolveRunDefaults(harness, input);
     const now = nowUnix();
     const schedule = input.schedule === undefined || input.schedule === null ? undefined : parseSchedule(input.schedule, now);
+    const hours = parseHours(input.hours);
     const title = (input.title?.trim() || objective.slice(0, 64)).slice(0, 120);
     if (defaults.access === "full" && input.confirmFull !== FULL_ACCESS_PHRASE) {
       throw new Error(`Type exactly "${FULL_ACCESS_PHRASE}" to use Full access for a mission or loop.`);
@@ -149,6 +158,7 @@ export class RunnerManager {
       updatedAt: now,
     };
     this.deps.store.createRunner(runner);
+    if (hours) runner.hours = this.deps.store.updateRunner(runner.id, { hours })?.hours;
     this.deps.audit("runner.create", `Created ${kind} "${title}"`, { data: { runnerId: runner.id, kind } });
     return runner;
   }
@@ -171,6 +181,9 @@ export class RunnerManager {
       finishedAt: undefined,
       stopReason: undefined,
       lastError: undefined,
+      // Time spent waiting does not count against the mission's minutes.
+      ...(runner.waitingFrom !== undefined && !scheduledReset ? { startedAt: (runner.startedAt ?? now) + (now - runner.waitingFrom) } : {}),
+      waitingFrom: undefined,
       lastCheckinAt: scheduledReset ? undefined : runner.lastCheckinAt,
       nextCheckinAt: now + runner.checkinSeconds,
     }) ?? runner;
@@ -183,7 +196,7 @@ export class RunnerManager {
   pause(id: string): RunnerRecord {
     const runner = this.require(id);
     if (runner.status !== "running") return runner;
-    const updated = this.deps.store.updateRunner(id, { status: "paused", stopReason: "paused by owner" }) ?? runner;
+    const updated = this.deps.store.updateRunner(id, { status: "paused", stopReason: "paused by owner", waitingFrom: runner.waitingFrom ?? nowUnix() }) ?? runner;
     this.deps.audit("runner.pause", `Paused ${runner.kind} "${runner.title}"`, { sessionId: runner.sessionId, data: { runnerId: id } });
     this.emit(updated, "runner.updated", { status: "paused" });
     return updated;
@@ -234,6 +247,10 @@ export class RunnerManager {
     if (this.deps.autonomyState().stopped) return;
     const now = nowUnix();
     for (const runner of this.deps.store.listRunners()) {
+      if (this.wakes && runner.status === "running" && runner.waitingFrom !== undefined && (runner.nextRunAt ?? 0) <= now) {
+        this.wake(runner, now);
+        continue;
+      }
       if (!runner.schedule || runner.status === "running" || runner.status === "paused" || runner.status === "stopped" || runner.status === "failed") continue;
       if (runner.nextRunAt !== undefined && runner.nextRunAt > now) continue;
       try {
@@ -245,6 +262,50 @@ export class RunnerManager {
         });
       }
     }
+  }
+
+  /** After a restart: missions and loops that were working carry on. One still held by another program is left to it. */
+  recover(): number {
+    this.wakes = true;
+    const stopped = this.deps.autonomyState().stopped;
+    let resumed = 0;
+    for (const runner of this.deps.store.listRunners()) {
+      if (runner.status !== "running" || this.active.has(runner.id)) continue;
+      const last = runner.lastRunId ? this.deps.store.getRun(runner.lastRunId) : undefined;
+      // Recovery has already closed every run nobody holds, so one still open belongs to a live program.
+      if (last && !["done", "failed", "cancelled"].includes(last.status)) continue;
+      if (stopped) {
+        this.deps.store.updateRunner(runner.id, { status: "paused", stopReason: "STOP switch is on", waitingFrom: runner.waitingFrom ?? runner.updatedAt });
+        continue;
+      }
+      resumed++;
+      if (runner.waitingFrom !== undefined) continue; // The timer wakes it when its wait ends.
+      const progress = last?.error
+        ? [...runner.progress, "Faraday restarted during the last turn, which may be half done. Check what it changed before going on."].slice(-40)
+        : runner.progress;
+      // The time the computer was off does not count against the job's minutes.
+      const now = nowUnix();
+      this.deps.store.updateRunner(runner.id, { progress, startedAt: (runner.startedAt ?? now) + (now - runner.updatedAt) });
+      this.deps.audit("runner.resume", `Carried on ${runner.kind} "${runner.title}" after a restart`, { sessionId: runner.sessionId, data: { runnerId: runner.id } });
+      void this.runLoop(runner.id);
+    }
+    return resumed;
+  }
+
+  private waitUntil(runner: RunnerRecord, at: number, why: string): void {
+    const updated = this.deps.store.updateRunner(runner.id, { nextRunAt: at, waitingFrom: nowUnix(), stopReason: `waiting until ${clockText(at)}: ${why}` }) ?? runner;
+    this.deps.audit("runner.wait", `${runner.kind === "loop" ? "Loop" : "Mission"} "${runner.title}" waits until ${clockText(at)}: ${why}`, { sessionId: runner.sessionId, data: { runnerId: runner.id } });
+    this.emit(updated, "runner.updated", { status: "waiting", until: at, reason: why });
+  }
+
+  private wake(runner: RunnerRecord, now: number): void {
+    const updated = this.deps.store.updateRunner(runner.id, {
+      startedAt: (runner.startedAt ?? now) + (now - (runner.waitingFrom ?? now)),
+      waitingFrom: undefined,
+      stopReason: undefined,
+    }) ?? runner;
+    this.emit(updated, "runner.updated", { status: "running" });
+    void this.runLoop(runner.id);
   }
 
   private require(id: string): RunnerRecord {
@@ -292,7 +353,8 @@ export class RunnerManager {
       `Workspace: ${this.deps.store.getWorkspace(runner.workspaceId)?.name ?? runner.workspaceId}`,
       ...(runner.helperId ? [`Preferred helper: ${runner.helperId}. Use the delegate tool when a bounded helper task fits.`] : []),
       `Recent progress:\n${recent}`,
-      "Rules: make the smallest useful step. Do not commit, push, deploy, send, spend, publish or perform any owner act. Stop and explain if you need the owner.",
+      "Rules: make the smallest useful step. Do not commit, push, deploy, send, spend, publish or perform any owner act.",
+      'If you cannot go on without an answer or an action from the owner, reply with a line that starts with "NEEDS YOU: " and ask for exactly that.',
     ];
     if (runner.kind === "loop") {
       return [
@@ -315,9 +377,9 @@ export class RunnerManager {
     try {
       while (true) {
         const runner = this.deps.store.getRunner(id);
-        if (!runner || runner.status !== "running") return;
+        if (!runner || runner.status !== "running" || runner.waitingFrom !== undefined) return;
         if (this.deps.autonomyState().stopped) {
-          const paused = this.deps.store.updateRunner(id, { status: "paused", stopReason: "STOP switch is on" }) ?? runner;
+          const paused = this.deps.store.updateRunner(id, { status: "paused", stopReason: "STOP switch is on", waitingFrom: nowUnix() }) ?? runner;
           this.emit(paused, "runner.updated", { status: "paused", reason: "STOP switch is on" });
           return;
         }
@@ -342,6 +404,11 @@ export class RunnerManager {
         }
         if (runner.budgetUsd !== undefined && usage.costUsd >= runner.budgetUsd) {
           this.finish(runner, "done", `cost budget reached ($${usage.costUsd.toFixed(2)}/$${runner.budgetUsd.toFixed(2)})`);
+          return;
+        }
+        const opens = waitForHours(runner.hours, now);
+        if (opens !== null) {
+          this.waitUntil(runner, opens, `it works ${runner.hours}`);
           return;
         }
         const sessionId = runner.sessionId;
@@ -372,7 +439,17 @@ export class RunnerManager {
         const result = await this.deps.waitForRun(handle.runId);
         const latest = this.deps.store.getRunner(id) ?? current;
         if (latest.status !== "running") return;
-        // Out of steps is not a failure here: the next turn goes on from the report.
+        const retryAt = result.status === "done" ? null : waitForLimit(result.error, nowUnix());
+        if (retryAt !== null) {
+          this.waitUntil(latest, retryAt, "a usage limit was reached");
+          return;
+        }
+        // Running out of steps or time is not a failure: the next turn goes on. Three in a row without finishing is.
+        const slow = isTurnTimeout(result.error) && latest.progress.slice(-2).filter((line) => line === TIMED_OUT).length < 2;
+        if (slow) {
+          this.deps.store.updateRunner(id, { turns: latest.turns + 1, iterations: latest.kind === "loop" ? latest.iterations + 1 : latest.iterations, progress: [...latest.progress, TIMED_OUT].slice(-40) });
+          continue;
+        }
         if (result.status !== "done" && !isStepLimitError(result.error)) {
           this.finish(latest, "failed", `turn ${result.status}`, result.error ?? `Turn ${result.status}.`);
           return;
@@ -390,9 +467,18 @@ export class RunnerManager {
           runId: handle.runId,
           data: { runnerId: id, turns: nextTurns, iterations: nextIterations },
         });
+        const question = ownerQuestion(text);
+        if (question) {
+          const reason = mail ? "needs you: see the chat" : `needs you: ${question}`;
+          const paused = this.deps.store.updateRunner(id, { status: "paused", stopReason: reason, waitingFrom: nowUnix() }) ?? updated;
+          this.deps.audit("runner.needs-owner", `${paused.kind === "loop" ? "Loop" : "Mission"} "${paused.title}" ${reason}`, { sessionId, runId: handle.runId, data: { runnerId: id } });
+          this.emit(paused, "runner.checkin", { needs: reason, turns: paused.turns, iterations: paused.iterations, progress: reason });
+          return;
+        }
         const exit = /^\s*(?:EXIT|MISSION COMPLETE)\s*:\s*(.+)$/im.exec(text);
         if (exit) {
           this.finish(updated, "done", mail ? "it reported that it was complete" : exit[0].trim().slice(0, 200));
+          if (updated.sessionId) this.deps.succeeded?.(updated.sessionId, updated.lastRunId);
           return;
         }
         if (updated.kind === "loop" && updated.iterations >= updated.maxIterations) {

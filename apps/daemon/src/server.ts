@@ -9,7 +9,7 @@ import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FULL_ACCESS_PHRASE, isAccessMode, isRouteName, isRunMode } from "@faraday/protocol";
 import type { AccessMode, RouteName, RunMode, RunRequest } from "@faraday/protocol";
-import { FaradayService, noModelMessage, RequestError, checkOutbound, closeShadowLedger, fenceCanaryResults, handoffOffer, startHandoff, policyOf, sweepBenchTempDirs, listProjectCommands, allowProjectCommand, saveProjectCommand } from "@faraday/kernel";
+import { FaradayService, noModelMessage, RequestError, checkOutbound, closeShadowLedger, fenceCanaryResults, handoffOffer, startHandoff, policyOf, sweepBenchTempDirs, listProjectCommands, allowProjectCommand, saveProjectCommand, pickedTarget, readTarget, chatLimits } from "@faraday/kernel";
 import type { McpSpawn } from "@faraday/kernel";
 import { entryCodes } from "./entryCodes.ts";
 import { BROWSER_MARK } from "../../../packages/kernel/src/webBrowser/session.ts";
@@ -17,16 +17,21 @@ import { BROWSER_CHECK_AGENT, mayHaveKey, probeSandbox, SandboxUnavailableError 
 import { WorkspacePathError, listWorkspaceTree, readGitBranch, readWorkspaceFile } from "./files.ts";
 import { routeLink } from "./linkRoutes.ts";
 import { routeMcp } from "./mcpRoutes.ts";
-import { routeProviders } from "./providerRoutes.ts";
+import { addSaved, routeProviders } from "./providerRoutes.ts";
 import { ledgerService, routeLedger } from "./ledgerRoutes.ts";
 import { routeUpdate } from "./updateRoutes.ts";
 import { refuseAttachments, routeAttachments, whoAnswers } from "./attachmentRoutes.ts";
 import { removeAttachment, sessionAttachments } from "../../../packages/kernel/src/attachments.ts";
+import { listFolders } from "./folders.ts";
 import { closePlans, latestPlanIdForSession, routePlans, type PlanRouteOptions } from "./planRoutes.ts";
+import { routeResources, routeSessionTarget } from "./resourceRoutes.ts";
+import { routeFleet } from "./fleetRoutes.ts";
+import { routeAuto } from "./autoRoutes.ts";
 import { closeSuggestions, routeSuggestions, startSuggestions } from "./suggestionRoutes.ts";
 import { routeMail } from "./mailRoutes.ts";
 import type { ServiceOptions } from "../../../packages/kernel/src/serviceTypes.ts";
 import { pictureFileBytes, renderingFor, routePictures } from "./pictureRoutes.ts";
+import { readPicture, savePicture } from "./faradayPicture.ts";
 import { deletePrivateChat } from "./chatDelete.ts";
 import { attachUsageLearning, detachUsageLearning } from "./usageWiring.ts";
 import { closeDesktop, routeDesktop, type DesktopRouteOptions } from "./desktopRoutes.ts";
@@ -128,6 +133,8 @@ function contentType(path: string): string {
       return "image/svg+xml";
     case ".png":
       return "image/png";
+    case ".jpg":
+      return "image/jpeg";
     case ".woff2":
       return "font/woff2";
     case ".json":
@@ -259,6 +266,8 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
     mcpSpawn: options.mcpSpawn ?? daemonMcpSpawn,
   });
   await service.init();
+  // A key saved before saving one was enough to connect.
+  addSaved(service);
   // Usage ledger learning from hosted calls: only when FARADAY_SHADOW_ROUTER=1 or FARADAY_PLANS=1.
   attachUsageLearning(service);
   // Benchmark folders from a crashed or killed daemon. Old ones only, so a live benchmark is never touched.
@@ -451,8 +460,35 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         sendJson(res, 200, service.ops.readGoals());
         return;
       }
+      if (method === "POST" && path === "/api/goals") {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, service.ops.addGoal(String(body.text ?? "")));
+        return;
+      }
+      if (parts[1] === "goals" && parts[2] && !parts[3] && method === "PATCH") {
+        sendJson(res, 200, service.ops.updateGoal(parts[2], await readJsonBody(req)));
+        return;
+      }
+      if (parts[1] === "goals" && parts[2] && !parts[3] && method === "DELETE") {
+        sendJson(res, 200, { ok: service.ops.removeGoal(parts[2]) });
+        return;
+      }
       if (method === "GET" && path === "/api/learning") {
         sendJson(res, 200, service.memory.learningProposals());
+        return;
+      }
+      // Copilot's GitHub token. The answer only says whether one is saved, never the value.
+      if (method === "GET" && path === "/api/helpers/copilot/token") {
+        sendJson(res, 200, service.connections.copilotTokenSaved());
+        return;
+      }
+      if (method === "PUT" && path === "/api/helpers/copilot/token") {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, service.connections.setCopilotToken(String(body.token ?? "")));
+        return;
+      }
+      if (method === "DELETE" && path === "/api/helpers/copilot/token") {
+        sendJson(res, 200, service.connections.setCopilotToken(null));
         return;
       }
       if (method === "GET" && path === "/api/helpers") {
@@ -477,6 +513,12 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         else sendError(res, 404, `No route for ${method} ${path}.`);
         return;
       }
+      // The picture that stands for Faraday, shared with paired phones.
+      if (method === "GET" && path === "/api/faraday-picture") return sendJson(res, 200, { ok: true, picture: readPicture(service) });
+      if (method === "PUT" && path === "/api/faraday-picture") {
+        const refused = savePicture(service, await readJsonBody(req));
+        return refused ? sendError(res, 400, refused) : sendJson(res, 200, { ok: true, picture: readPicture(service) });
+      }
       // Picture routes. The file route sends bytes, not JSON.
       if (method === "GET" && parts[1] === "pictures" && parts[2] === "file" && parts[3] && !parts[4]) {
         const bytes = pictureFileBytes(service, parts[3]);
@@ -494,6 +536,20 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         else sendError(res, 404, `No route for ${method} ${path}.`);
         return;
       }
+      // The sample and the suggested goals can quote the owner's files and chats, and the switch changes what is offered: this computer only.
+      if (
+        (method === "GET" && parts[1] === "suggestions" && parts[2] === "sample" && !parts[3]) ||
+        (method === "GET" && parts[1] === "suggestions" && parts[2] === "goal-ideas" && !parts[3]) ||
+        (method === "POST" && parts[1] === "suggestions" && parts[2] === "sample" && !parts[3]) ||
+        (method === "POST" && parts[1] === "suggestions" && parts[2] === "strict" && !parts[3]) ||
+        (method === "POST" && parts[1] === "suggestions" && parts[2] === "goal-ideas" && !parts[3])
+      ) {
+        if (!sameKey(supplied, token)) return sendError(res, 403, "Only this computer can do that.");
+        const out = await routeSuggestions(service, method, parts, method === "POST" ? await readJsonBody(req) : {});
+        if (out) sendJson(res, out.status, out.body);
+        else sendError(res, 404, `No route for ${method} ${path}.`);
+        return;
+      }
       // Suggestion routes, one check per route so the route snapshot lists each one.
       if (
         (method === "GET" && parts[1] === "suggestions" && !parts[2]) ||
@@ -504,6 +560,8 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         (method === "POST" && parts[1] === "suggestions" && parts[2] === "sources" && !parts[3]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "accept" && !parts[4]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "change" && !parts[4]) ||
+        (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "close" && !parts[4]) ||
+        (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "job" && !parts[4]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "discard" && !parts[4]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "later" && !parts[4]) ||
         (method === "POST" && parts[1] === "suggestions" && parts[2] && parts[3] === "never" && !parts[4]) ||
@@ -531,6 +589,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
       if (
         (method === "POST" && path === "/api/plans") ||
         (method === "GET" && parts[1] === "plans" && parts[2] && !parts[3]) ||
+        (method === "GET" && parts[1] === "plans" && parts[2] && parts[3] === "choices" && parts[4] && !parts[5]) ||
         (method === "POST" && parts[1] === "plans" && parts[2] && parts[3] === "approve" && !parts[4]) ||
         (method === "POST" && parts[1] === "plans" && parts[2] && parts[3] === "steps" && parts[4] && !parts[5]) ||
         (method === "DELETE" && parts[1] === "plans" && parts[2] && parts[3] === "steps" && parts[4] && !parts[5]) ||
@@ -654,8 +713,18 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
       }
       if (parts[1] === "workspaces" && parts[2] && method === "PATCH") {
         const body = await readJsonBody(req);
-        const workspace = service.sessions.setWorkspacePrivate(parts[2], Boolean(body.private));
-        sendJson(res, 200, workspace);
+        // Hands-off decides what runs without asking, so only this computer's own key may set it.
+        if (body.handsOff !== undefined && !sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change hands-off.");
+        const found = service.store.getWorkspace(parts[2]);
+        if (!found) return sendError(res, 404, "Workspace not found.");
+        if (typeof body.private === "boolean") service.sessions.setWorkspacePrivate(parts[2], body.private);
+        // null: follow the main switch again.
+        if (typeof body.handsOff === "boolean" || body.handsOff === null) {
+          service.store.setWorkspaceHandsOff(parts[2], body.handsOff ?? undefined);
+          service.audit("workspace.handsOff", `Set hands-off=${body.handsOff ?? "follow"} on ${found.name}`, {});
+        }
+        if (typeof body.name === "string" && body.name.trim()) service.store.setWorkspaceName(parts[2], body.name.trim().slice(0, 80));
+        sendJson(res, 200, service.store.getWorkspace(parts[2]));
         return;
       }
 
@@ -710,7 +779,52 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         return;
       }
 
+      // The Fleet cards. Changing one decides where work goes, so only this computer's own key may.
+      // One check per route so the route snapshot lists each one.
+      if (
+        (method === "GET" && path === "/api/fleet") ||
+        (method === "PUT" && parts[1] === "fleet" && parts[2] && !parts[3])
+      ) {
+        if (method === "PUT" && !sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change the Fleet.");
+        try {
+          const out = await routeFleet(service, method, parts[2], await readJsonBody(req));
+          if (out) return sendJson(res, out.status, out.body);
+          return sendError(res, 404, `No route for ${method} ${path}.`);
+        } catch (error) {
+          return sendError(res, error instanceof RequestError ? error.status : 400, error instanceof Error ? error.message : String(error));
+        }
+      }
+
+      // What may be used without asking. Changing it is for this computer's own key.
+      if (
+        (method === "GET" && path === "/api/auto") ||
+        (method === "PUT" && path === "/api/auto")
+      ) {
+        if (method === "PUT" && !sameKey(supplied, token)) return sendError(res, 403, "Only this computer can change what runs without asking.");
+        const out = await routeAuto(service, method, method === "PUT" ? await readJsonBody(req) : {});
+        return sendJson(res, out.status, out.body);
+      }
+
+      if (method === "GET" && path === "/api/folders") {
+        try {
+          sendJson(res, 200, listFolders(url.searchParams.get("path") ?? ""));
+        } catch {
+          sendJson(res, 404, { ok: false, error: "That folder can't be opened." });
+        }
+        return;
+      }
+
       // Sessions
+      if (method === "GET" && path === "/api/resources") {
+        const out = await routeResources(service);
+        sendJson(res, out.status, out.body);
+        return;
+      }
+      if (parts[1] === "sessions" && parts[2] && parts[3] === "target" && !parts[4] && method === "PUT") {
+        const out = routeSessionTarget(service, parts[2], await readJsonBody(req));
+        sendJson(res, out.status, out.body);
+        return;
+      }
       if (method === "POST" && path === "/api/sessions") {
         const body = await readJsonBody(req);
         const session = service.sessions.createSession(String(body.workspaceId ?? ""), typeof body.title === "string" ? body.title : undefined);
@@ -723,6 +837,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
         const planId = latestPlanIdForSession(service, session.id, options.plans);
         sendJson(res, 200, {
           session,
+          ...chatLimits(service, session.id),
           events: service.store.listEvents(session.id),
           runs: service.store.listSessionRuns(session.id),
           artifacts: service.store.listArtifacts(session.id),
@@ -778,12 +893,16 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
           allowDemo: body.allowDemo === true,
           attachments: Array.isArray(body.attachments) ? body.attachments.filter((id): id is string => typeof id === "string") : undefined,
           commands: true,
+          ...(body.target === undefined ? {} : { target: readTarget(body.target, service.config.config.models) }),
         };
         // Asked before the message is stored, so choosing a model first leaves no failed run behind.
         const route = service.runDefaults({ route: request.route }).route;
         const inPrivate = route === "private" || service.store.getWorkspace(session.workspaceId)?.private === true;
-        if (request.text.trim() && !service.setup.benchRunning() && service.gateway.isUnaskedDemo(await service.gateway.resolve(route, inPrivate), request.allowDemo)) return sendError(res, 409, noModelMessage(service.config.config.models, inPrivate));
-        const refused = request.attachments?.length ? await refuseAttachments(service, session, request) : null;
+        // A picked target is checked by the run itself, which never falls back to the Demo model.
+        const picked = pickedTarget(request.target ?? session.target);
+        const usesPick = picked !== undefined && (route !== "private" || service.gateway.targetStaysHere(picked));
+        if (!usesPick && request.text.trim() && !service.setup.benchRunning() && service.gateway.isUnaskedDemo(await service.gateway.resolve(route, inPrivate), request.allowDemo)) return sendError(res, 409, noModelMessage(service.config.config.models, inPrivate));
+        const refused = request.attachments?.length ? await refuseAttachments(service, session, request, usesPick ? picked : undefined) : null;
         if (refused) return sendError(res, refused.status, refused.message);
         const handle = service.runControl.startTurn(session.id, request);
         sendJson(res, 202, handle);
@@ -804,7 +923,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
 
       // Runs
       if (parts[1] === "runs" && parts[2] && parts[3] === "cancel" && method === "POST") {
-        service.runControl.cancelRun(parts[2]);
+        await service.runControl.stopRun(parts[2]);
         sendJson(res, 200, { ok: true, runId: parts[2] });
         return;
       }
@@ -1002,6 +1121,7 @@ export async function createFaradayServer(options: ServerOptions): Promise<Farad
           helperId: String(body.helperId ?? ""),
           prompt: String(body.prompt ?? ""),
           confined: body.confined === true,
+          include: Array.isArray(body.include) ? body.include.map(String) : [],
         }));
         return;
       }

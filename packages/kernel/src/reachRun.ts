@@ -7,6 +7,7 @@ import type { Action, PolicyVerdict, ReachSettings, Workspace } from "@faraday/p
 import { dataDirDenyPaths, dataDirs, isConfined, isSignInPath, readableFolders } from "@faraday/sys";
 import type { CommandReach } from "@faraday/sys";
 import type { ConfigStore } from "./config.ts";
+import { HELD_NOTE, heldPaths, namesHeld } from "./heldFiles.ts";
 import { isProtectedRead, isProtectedWrite } from "./policy.ts";
 import { PERSONAL_MARK, hideSecrets, namedSecret, placeVerdict, readVerdict, realTarget, within } from "./reach.ts";
 import type { Store } from "./store.ts";
@@ -18,11 +19,15 @@ export interface RunReach extends ReachSettings {
   folders: string[];
   /** Private projects. */
   hidden: string[];
+  /** Files written from the owner's own things, by full path. */
+  held?: ReadonlySet<string>;
 }
 
 /** What the tools need from a run. Tests that call a tool on its own leave it out and get the strictest rules. */
 export interface ReachState {
   current(): RunReach;
+  /** The held files alone, which needs no model to be known. */
+  held?(): ReadonlySet<string>;
   /** Exact places and commands the owner said yes to in this run. */
   approved: Set<string>;
   /** Counts what was read outside the project, so the output can be marked. */
@@ -42,6 +47,7 @@ export function runReach(parts: { store: Store; config: ConfigStore }, workspace
     local,
     folders: others.filter((other) => !other.private).map((other) => other.path),
     hidden: others.filter((other) => other.private).map((other) => other.path),
+    held: heldPaths(parts.store),
   };
 }
 
@@ -81,6 +87,7 @@ export function createReachState(
       const reach = runReach(parts, workspace, isLocal());
       return projectOnlyRuns.has(runId) ? { ...reach, read: "project", photos: false, folders: [] } : reach;
     },
+    held: () => heldPaths(parts.store),
     approved: new Set(),
     personal: {
       reads: 0,
@@ -95,11 +102,12 @@ export function createReachState(
 }
 
 type Use = "read" | "write";
-type Judged = { verdict: PolicyVerdict; personal: boolean };
+type Judged = { verdict: PolicyVerdict; personal: boolean; said?: string };
 const allow = (personal: boolean): Judged => ({ verdict: { verdict: "allow", code: "reach", reason: "" }, personal });
 const deny = (code: string, reason: string, alternative?: string): Judged => ({ verdict: { verdict: "deny", code, reason, alternative }, personal: false });
 const ask = (reason: string, personal: boolean): Judged => ({ verdict: { verdict: "ask", code: "outside_project", reason, alternative: "Allowing it covers this one time only." }, personal });
 
+const HELD_ONLY = "This file was written from your own files, so it is only shown to models that run on this computer.";
 const DRAFT_ONLY = "This path leads out of the draft folder, and a draft is made with that folder only.";
 const LOCAL_ONLY = "Your own files are only shown to models that run on this computer, and this chat uses one that runs online.";
 
@@ -123,6 +131,7 @@ function judgePlace(root: string, raw: string, use: Use, reach: RunReach): Judge
     if (hidesOwnData(root, real)) return done(deny(use === "read" ? "protected_read" : "protected_write", `Faraday's own data is not ${use === "read" ? "read" : "changed"} by its tools: ${raw}`));
     if (isSignInPath(real)) return done(deny(use === "read" ? "protected_read" : "protected_write", `Sign-in and key files are not ${use === "read" ? "read" : "changed"} by Faraday's tools: ${raw}`));
     if (at.linked && (use === "read" ? isProtectedRead(at.rel) : isProtectedWrite(at.rel))) return done(deny(use === "read" ? "protected_read" : "protected_write", `${raw} is a link to a protected file: ${at.rel}`));
+    if (reach.held?.has(real)) return done(reach.local ? { ...allow(true), said: HELD_NOTE } : deny("personal_local_only", HELD_ONLY));
     return done(allow(false));
   }
   if (isConfined(root)) return done(deny("draft_folder", DRAFT_ONLY));
@@ -134,6 +143,7 @@ function judgePlace(root: string, raw: string, use: Use, reach: RunReach): Judge
   if (use === "write" && isProtectedWrite(real)) return done(deny(code, `Faraday will not change a protected path: ${real}`, "Ask the owner to change that file."));
   if (place === "photo") return done(deny("photos_off", `${real} is among the owner's photos, which Faraday leaves alone until the owner asks for help with them.`));
   if (place === "outside") return done(deny("outside_project", `${real} is outside this project, in a system folder that is not read or changed.`));
+  if (reach.held?.has(real)) return done(reach.local ? { ...allow(true), said: HELD_NOTE } : deny("personal_local_only", HELD_ONLY));
   if (added && use === "read") return done(allow(false));
   if (!added && !reach.local) return done(deny("personal_local_only", LOCAL_ONLY, "Switch the route to Private and ask again."));
   if (use === "read") return done(reach.read === "computer" ? allow(true) : ask(`This would read a file outside this project: ${real}`, true));
@@ -161,6 +171,10 @@ export function judgeCall(root: string, tool: string, args: Record<string, unkno
   const secret = (tool === "run_command" || tool === "run_background") && namedSecret(root, String(args.command ?? ""));
   if (secret) return { verdict: deny("secret_named", `This command names ${secret}, where sign-ins or keys are kept. Faraday never reads those.`, "Do not look for another way to it. Carry on without it.").verdict, where: secret, approve: () => {} };
   const use = FILE_TOOLS[tool];
+  if ((tool === "run_command" || tool === "run_background") && namesHeld(root, String(args.command ?? ""), state.held ? state.held() : state.current().held)) {
+    if (!state.current().local) return { verdict: deny("personal_local_only", HELD_ONLY).verdict, where: "a file written from your own files", approve: () => {} };
+    state.personal.note(HELD_NOTE);
+  }
   let judged: Judged;
   let key: string;
   let where: string;
@@ -188,7 +202,7 @@ export function toolPath(root: string, raw: string, use: Use, state: ReachState 
   // A yes to changing a file covers reading it back.
   const yes = state.approved.has(`${use}\n${place.real}`) || (use === "read" && state.approved.has(`write\n${place.real}`));
   if (place.verdict.verdict === "ask" && !yes) throw new Error(`${place.verdict.reason}. The owner has not approved that.`);
-  if (place.personal) state.personal.note();
+  if (place.personal) state.personal.note(place.said);
   const at = locate(root, raw);
   return at.inside ? at.full : at.real;
 }

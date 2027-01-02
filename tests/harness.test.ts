@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import { FULL_ACCESS_PHRASE } from "@faraday/protocol";
 import { RunnerManager } from "../packages/kernel/src/runners.ts";
+import { modelWindowFor } from "../packages/kernel/src/context.ts";
 import { copyFixture, makeService, tempDir } from "./helpers.ts";
 
 function sleep(ms: number): Promise<void> {
@@ -421,7 +422,8 @@ test("harness defaults, full-access phrase, lane safety and wrapped-app STOP are
   assert.equal(run?.route, "private");
   await env.service.runControl.waitForRun(handle.runId);
   const context = env.service.store.listEvents(session.id).find((event) => event.type === "note" && event.data.kind === "context");
-  const window = env.service.config.config.models.localContextWindow;
+  // The demo model is not a model on this computer and names no window, so the general fallback applies.
+  const window = modelWindowFor("faraday-demo");
   assert.equal(context?.data.budgetTokens, Math.max(2000, Math.floor(window * 0.4)));
   const fullHandle = env.service.runControl.startTurn(session.id, { text: "Explain what is in this project.", mode: "ask", access: "full", route: "private", confirmFull: FULL_ACCESS_PHRASE });
   const fullResult = await env.service.runControl.waitForRun(fullHandle.runId);

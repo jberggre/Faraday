@@ -41,7 +41,7 @@ function holds(db: DatabaseSync, planId: string): number {
   return (db.prepare("SELECT COUNT(*) AS n FROM reservation WHERE run_id = ?").get(planId) as { n: number }).n;
 }
 
-function makeService(db: DatabaseSync, runners: Partial<StepRunners> = {}, ready = ["agy", "copilot"]) {
+function makeService(db: DatabaseSync, runners: Partial<StepRunners> = {}, ready = ["agy", "claude"]) {
   migrateLedger(db);
   seedRoutingConfig(db, NOW);
   const base: StepRunners = {

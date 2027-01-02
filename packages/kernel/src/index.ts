@@ -9,7 +9,7 @@ export { searchSessions } from "./sessionSearch.ts";
 export type { SessionSearchHit, SessionSearchOptions } from "./sessionSearch.ts";
 export { MemoryService } from "./memory.ts";
 export type { LearningProposal } from "./memory.ts";
-export { evaluateAction, isProtectedRead, isProtectedWrite, isReadOnlyMode, approvalExpiry } from "./policy.ts";
+export { evaluateAction, yesCovers, isProtectedRead, isProtectedWrite, isReadOnlyMode, approvalExpiry } from "./policy.ts";
 export type { PolicyContext } from "./policy.ts";
 export { PERSONAL_MARK, assertMaySend, hiddenInside, hideSecrets, isLocalModel, readVerdict } from "./reach.ts";
 export type { ReadRules, ReadVerdict } from "./reach.ts";
@@ -34,6 +34,7 @@ export {
   clearNeedsSignIn,
   markNeedsSignIn,
 } from "./models.ts";
+export { listHostedModels } from "./hostedModels.ts";
 export { FREE_PROVIDERS, addProvider } from "./secrets/providerCatalog.ts";
 export { scrubSecrets, registerSecrets } from "./secretScrub.ts";
 export { SecretStore } from "./secrets/secretStore.ts";
@@ -70,6 +71,10 @@ export { sweepBenchTempDirs } from "./setup/runner.ts";
 export type { RunnerCreateInput, RunnerDeps } from "./runners.ts";
 export { LaneManager } from "./lanes.ts";
 export { handoffOffer, startHandoff } from "./handoff.ts";
+export { chatLimits, listResources } from "./resources.ts";
+export { buildChatBrief } from "./chatBrief.ts";
+export { runAgentTurn } from "./agentTurn.ts";
+export { TargetUnavailableError, pickedTarget, readTarget } from "./chatTarget.ts";
 export type { HandoffHelper, HandoffOffer } from "./handoff.ts";
 export type { LaneStartInput, LaneDeps } from "./lanes.ts";
 export { WrappedAppManager, defaultWrappedApps } from "./wrappedApps.ts";

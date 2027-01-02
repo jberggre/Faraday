@@ -39,9 +39,8 @@ test("26: the words on the orange button can be read in every theme", () => {
 
 test("27: each delete and the revert ask first", () => {
   const asks: [string, RegExp][] = [
-    ["apps/web/src/pages/AutomatePage.tsx", /Delete this/g],
-    ["apps/web/src/pages/Watches.tsx", /Delete this/g],
-    ["apps/web/src/HarnessPanels.tsx", /Delete this/g],
+    // Jobs, watches and runners are cards on one board.
+    ["apps/web/src/JobBoard.tsx", /Delete "/g],
     ["apps/web/src/pages/LibraryPage.tsx", /Delete this/g],
     ["apps/web/src/phone/PhoneCard.tsx", /Delete this/g],
     ["apps/web/src/panel/PanelTabs.tsx", /Put the files back/g],

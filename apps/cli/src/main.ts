@@ -6,11 +6,12 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { stdin as input, stdout as output } from "node:process";
 import { join } from "node:path";
-import { FULL_ACCESS_PHRASE, RUN_MODES, ROUTES, ACCESS_MODES, resolveRunDefaults } from "@faraday/protocol";
+import { FULL_ACCESS_PHRASE, NOBODY_ANSWERED, RUN_MODES, ROUTES, ACCESS_MODES, resolveRunDefaults } from "@faraday/protocol";
 import type { AccessMode, ApprovalDecision, Fact, HarnessSettings, RouteName, RunMode } from "@faraday/protocol";
-import { FaradayService, checkOutbound, defaultDataDir, defaultWorkDir, fenceCanaryResults, formatBenchmark, policyOf , NO_MODEL_MESSAGE, listOllamaModels, normalizeModelName } from "@faraday/kernel";
+import { FaradayService, checkOutbound, defaultDataDir, defaultWorkDir, fenceCanaryResults, formatBenchmark, policyOf, yesCovers, NO_MODEL_MESSAGE, listOllamaModels, normalizeModelName } from "@faraday/kernel";
 import { probeSandbox } from "@faraday/sys";
 import { createFaradayServer } from "../../daemon/src/server.ts";
+import { revokePhone } from "../../daemon/src/phoneRevoke.ts";
 import { runConsole } from "./tui/console.ts";
 import type { ConsoleFlags } from "./tui/console.ts";
 import { runLineRepl } from "./tui/line.ts";
@@ -77,6 +78,7 @@ Usage:
   faraday stop                    stop the local daemon
   faraday brief                   print the owner's Today digest
   faraday work run "<text>"      one agent turn (--workspace, --mode, --access, --route, --yes, --deny, --demo)
+                                 --yes approves no more than Full access would
   faraday work build [--session id]  build the latest plan artifact in a session
   faraday work chat              interactive terminal chat
   faraday work sessions          recent sessions
@@ -211,7 +213,7 @@ async function workRun(flags: Flags): Promise<void> {
     const rl = input.isTTY && !flags.booleans.has("yes") && !flags.booleans.has("deny")
       ? createInterface({ input, output })
       : null;
-    const approve = async (action: { summary: string; preview: { kind: string; body: string }; risk: string; ownerAct: boolean; effects?: { sendOrKeep?: boolean } }, verdict: { reason: string; alternative?: string }): Promise<ApprovalDecision> => {
+    const approve = async (action: { summary: string; preview: { kind: string; body: string }; risk: string; ownerAct: boolean; kind: string; args?: Record<string, unknown>; effects?: { sendOrKeep?: boolean } }, verdict: { code: string; reason: string; alternative?: string }): Promise<ApprovalDecision> => {
       console.log(`\n[approval] ${showHidden(action.summary)}`);
       console.log(`  why: ${verdict.reason}`);
       // Typed text going out is a person's choice each time: --yes does not make it.
@@ -221,7 +223,11 @@ async function workRun(flags: Flags): Promise<void> {
       }
       console.log(`  ${action.preview.kind}: ${showHidden(action.preview.body).split("\n").slice(0, 8).join("\n  ")}`);
       if (action.ownerAct) console.log("  This is an owner act. It is never covered by a grant.");
-      if (flags.booleans.has("yes")) return "once";
+      if (flags.booleans.has("yes")) {
+        if (yesCovers(action, verdict)) return "once";
+        console.log("  --yes does not cover this, so it was not approved. Run without --yes to be asked.");
+        return "deny";
+      }
       if (flags.booleans.has("deny") || !rl) return "deny";
       const answer = (await rl.question("Approve? [y]once / [s]ession / [p]roject / [N]no: ")).trim().toLowerCase();
       if (answer === "y" || answer === "yes") return "once";
@@ -263,13 +269,13 @@ async function workRun(flags: Flags): Promise<void> {
         console.log(cleanText(`\n[question] ${question.question ?? ""}${question.options?.length ? `\n  options: ${question.options.join(" | ")}` : ""}`));
         if (rl && input.isTTY) {
           void rl.question("Answer: ").then((answer) => {
-            svc.runControl.answerQuestion(question.id as string, answer.trim() || "Use your best judgement.");
+            svc.runControl.answerQuestion(question.id as string, answer.trim() || NOBODY_ANSWERED);
           });
         } else {
-          console.log("[question] No interactive terminal; answering: Proceed with your best judgement.");
+          console.log("[question] No interactive terminal, so nobody can answer. Nothing is approved.");
           // After this event returns: the run only starts waiting for the answer then.
           const id = question.id;
-          setImmediate(() => svc.runControl.answerQuestion(id, "Proceed with your best judgement."));
+          setImmediate(() => svc.runControl.answerQuestion(id, NOBODY_ANSWERED));
         }
       }
       if (event.type === "plan.updated") {
@@ -299,7 +305,13 @@ async function workRun(flags: Flags): Promise<void> {
       }
     });
     const handle = svc.runControl.startTurn(session.id, { text, mode, access, confirmFull: stringFlag(flags, "confirm"), route, allowDemo: flags.booleans.has("demo") }, { approve });
+    // Closing or killing this command ends its job. Without this the job would go on with nobody watching it.
+    const stop = (): void => svc.runControl.cancelRun(handle.runId);
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    for (const signal of signals) process.on(signal, stop);
+    rl?.on("SIGINT", stop);
     const result = await svc.runControl.waitForRun(handle.runId);
+    for (const signal of signals) process.off(signal, stop);
     unsubscribe();
     if (rl) rl.close();
     if (result.status === "done") {
@@ -857,7 +869,7 @@ async function runAutomate(sub: string | undefined, flags: Flags): Promise<void>
           }
           if (event.type === "question.asked") {
             const id = (event.data.question as { id?: string } | undefined)?.id;
-            if (id) setImmediate(() => svc.runControl.answerQuestion(id, "Proceed with your best judgement."));
+            if (id) setImmediate(() => svc.runControl.answerQuestion(id, NOBODY_ANSWERED));
           }
         });
         let run = svc.store.getRun(handle.runId);
@@ -923,7 +935,7 @@ async function runAutomate(sub: string | undefined, flags: Flags): Promise<void>
     }
     if (sub === "goals") {
       const goals = svc.ops.readGoals();
-      if (!goals.exists) console.log(`No goals file yet. Create ${goals.path} yourself; Faraday never writes it.`);
+      if (!goals.exists) console.log("No goals yet. Add them on the Automate page.");
       else console.log(goals.text);
       return;
     }
@@ -1175,7 +1187,7 @@ function runConnect(sub: string | undefined, flags: Flags): void {
       }
       if (action === "revoke") {
         const id = flags.positional[2] ?? "";
-        const devices = svc.registry.revokeDevice(id);
+        const devices = revokePhone(svc, id);
         const device = devices.find((d) => d.id === id);
         if (device) console.log(`Revoked device ${device.name} (${device.id}).`);
         else notFound("Device not found.");

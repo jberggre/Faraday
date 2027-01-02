@@ -3,7 +3,7 @@
 // helper, private-workspace refusal, privacy fence, checkpoints, audit) and the local model on this
 // machine. The planner model is always the local Ollama model, never a hosted one, so task text
 // does not leave the machine before the owner approves anything.
-import { staysLocal } from "../../../packages/kernel/src/reachRun.ts";
+import { isPersonalChat, staysLocal } from "../../../packages/kernel/src/reachRun.ts";
 import type { RoutedPlan } from "@faraday/protocol";
 import { newId, nowUnix } from "@faraday/protocol";
 import { isLocalModel, mainLocalAdapter } from "@faraday/kernel";
@@ -11,19 +11,24 @@ import { profileFor, speedOn } from "../../../packages/kernel/src/modelProfile.t
 import { askWithFallback } from "../../../packages/kernel/src/thinking.ts";
 import type { FaradayService } from "@faraday/kernel";
 import { finalPlanTests } from "./planTests.ts";
+import { writtenFiles } from "./planWrites.ts";
+import { holdFiles } from "../../../packages/kernel/src/heldFiles.ts";
+import { fileStamps } from "../../../packages/kernel/src/heldWrites.ts";
 import type { Workspace } from "@faraday/protocol";
 // Relative imports: the planner is not in the package index, and the worktree's node_modules resolves @faraday/kernel outside it.
 import { runAcpStep, toStepOutcome, type PermissionAnswer } from "../../../packages/kernel/src/acp/acpRunner.ts";
 import { getVerifiedAcpCommand } from "../../../packages/kernel/src/acp/commands.ts";
+import { roleForKind } from "../../../packages/kernel/src/fleet/team.ts";
 import { createNodeAcpSpawner } from "../../../packages/kernel/src/acp/nodeSpawner.ts";
 import { maySendTyped } from "../../../packages/kernel/src/askWords.ts";
 import { checkOutbound, policyOf } from "../../../packages/kernel/src/fenceFloor.ts";
 import { getHelperAdapter } from "../../../packages/kernel/src/helperRegistry.ts";
 import { AnthropicAdapter, OpenAiCompatibleAdapter, envKeyLookup, providerNeedsSignIn } from "../../../packages/kernel/src/models.ts";
 import { waitForGpuTurn } from "../../../packages/kernel/src/gpuTurns.ts";
-import { isShutIn } from "../../../packages/kernel/src/orchestrator.ts";
+import { isShutIn, type HelperRunResult } from "../../../packages/kernel/src/orchestrator.ts";
 import type { PlannerModel } from "../../../packages/kernel/src/planner/planTask.ts";
 import type { StepRunners } from "../../../packages/kernel/src/planner/planService.ts";
+import type { LocalStep, StepContext } from "../../../packages/kernel/src/planner/planRunStep.ts";
 import type { DispatchResult } from "../../../packages/kernel/src/planner/dispatchPlan.ts";
 
 /** How long one helper part of a plan may take; the card estimates the same. */
@@ -45,15 +50,16 @@ function onThisComputer(service: FaradayService) {
   return adapter;
 }
 
-/** The planner: one plain chat with the local model, no tools. */
+/** The planner: one plain chat with the local model, no tools, working as the card that splits jobs. */
 export function realPlannerModel(service: FaradayService, sessionId: string): PlannerModel {
   return async (prompt) => {
     const workspace = workspaceOfSession(service, sessionId);
     const adapter = onThisComputer(service);
     await waitForGpuTurn({ configDir: service.config.configDir, adapter });
     const own = profileFor(service.config.config.models, adapter.model);
+    const lead = roleForKind("split", service.config.agents);
     const response = await askWithFallback(adapter, {
-      messages: [{ role: "user", content: prompt }],
+      messages: [{ role: "system", content: `You are the ${lead.name}. ${lead.mandate}` }, { role: "user", content: prompt }],
       tools: [],
       workspace,
       mode: "plan",
@@ -78,6 +84,62 @@ export function realReadyProviders(service: FaradayService): ReadonlySet<string>
     if (keyFor(provider.secretId, provider.apiKeyEnv)) ready.add(provider.id);
   }
   return ready;
+}
+
+/**
+ * A build or web step done on this computer: an ordinary run in a chat of its own, which may change the project.
+ * Its changes are also noted under the plan's run, so undoing the plan puts them back. Whatever it has to ask is
+ * asked in the plan's chat.
+ */
+async function localWork(service: FaradayService, ctx: StepContext): Promise<LocalStep> {
+  const models = service.config.config.models;
+  const model = ctx.step.target?.model && ctx.step.target.model !== "@main" ? ctx.step.target.model : models.localModel;
+  if (!isLocalModel({ kind: "local", model, baseUrl: models.ollamaUrl })) throw new Error(`Not sent: ${model} does not run on this computer. Pick a local model in Settings.`);
+  const workspace = workspaceOfSession(service, ctx.sessionId);
+  const alone = ctx.plan.private || ctx.step.private === true || ctx.held === true || workspace.private;
+  if (alone && ctx.step.kind === "web") throw new Error("this part works with private information, so it can't look anything up online");
+  const child = service.sessions.createSession(workspace.id, `Plan part: ${ctx.step.title}`.slice(0, 120), ctx.sessionId);
+  const before = fileStamps(workspace.path);
+  const { runId } = service.runControl.startTurn(
+    child.id,
+    { text: ctx.prompt, mode: "build", access: "auto", route: alone ? "private" : "auto", target: { provider: "ollama", model } },
+    {
+      autonomous: true,
+      // A step on this computer is not handed on to an outside helper.
+      approve: async (action, verdict) => (action.tool !== "delegate" && (await service.runControl.proposeApproval(action, verdict, ctx.sessionId, ctx.runId)) ? "once" : "deny"),
+    },
+  );
+  service.audit("plan.local", `"${ctx.step.title}" is being done on this computer by ${model}`, { sessionId: ctx.sessionId, runId: ctx.runId, data: { planId: ctx.plan.id, stepId: ctx.step.id, childRunId: runId } });
+  const stop = (): void => {
+    service.runControl.cancelRun(runId);
+    service.runControl.denyRunOwnerRequests(ctx.runId);
+  };
+  ctx.signal?.addEventListener("abort", stop, { once: true });
+  if (ctx.signal?.aborted) stop();
+  const changedFiles = (): string[] => [...new Set(service.store.listRunCheckpoints(runId).map((point) => point.path))];
+  // What it has written that must not go into an outside copy, once it holds anything of the owner's.
+  const written = (): string[] => (ctx.held === true || isPersonalChat(service.store, child.id) ? writtenFiles(service, child.id, workspace.path, changedFiles(), before) : []);
+  ctx.writing?.(written);
+  try {
+    const result = await service.runControl.waitForRun(runId);
+    if (ctx.signal?.aborted) throw new Error("cancelled by owner");
+    if (result.status !== "done") throw new Error(result.error ?? "the run did not finish");
+    const commands = service.store.listEvents(child.id).some((event) => event.type === "tool.finished" && event.data.name === "run_command" && event.data.ok === true);
+    return { text: result.text, applied: changedFiles(), commands, childRunIds: [runId], staysLocal: isPersonalChat(service.store, child.id) };
+  } catch (error) {
+    const [applied, held] = [changedFiles(), isPersonalChat(service.store, child.id)];
+    // What a failed part wrote can hold what it read, so the job's chat stays on this computer too.
+    if (held && applied.length > 0 && !isPersonalChat(service.store, ctx.sessionId)) {
+      service.emitEvent(ctx.sessionId, ctx.runId, "note", { kind: "personal", text: "A part of this job read your own files, changed the project and failed. From here on this chat stays with the models on your computer." });
+    }
+    throw Object.assign(error instanceof Error ? error : new Error(String(error)), { applied, staysLocal: held });
+  } finally {
+    ctx.signal?.removeEventListener("abort", stop);
+    // On record for the project, so later plans and hand-offs leave them out too.
+    holdFiles(service.store, workspace.path, written());
+    // Oldest first, as they happened, and also when the run was stopped or failed part way.
+    for (const point of service.store.listRunCheckpoints(runId).reverse()) service.store.addCheckpoint({ ...point, id: newId("ckpt"), runId: ctx.runId, sessionId: ctx.sessionId });
+  }
 }
 
 function runSummary(result: DispatchResult): string {
@@ -129,8 +191,14 @@ export function realRunners(service: FaradayService): StepRunners {
       let applied: string[] = [];
       let skipped: string[] = [];
       let sent = false;
+      let usage: HelperRunResult["usage"];
       const text = await service.subagents.delegateToHelper(helperId, ctx.prompt, workspaceOfSession(service, ctx.sessionId), ctx.sessionId, ctx.runId, mode, ctx.signal, STEP_TIMEOUT_MS, {
         merge: true,
+        keepPartial: true,
+        // A card line and the owner's own pick name a model. The router's picks leave it to the helper.
+        // A pick saved by an older card could carry another app's model name for Claude; Claude Code then uses its own.
+        ...((ctx.step.via === "card" || (ctx.step.reason === "chosen by owner" && (helperId !== "claude" || /^(opus|sonnet|haiku)$/.test(ctx.step.model)))) && ctx.step.model !== "*" ? { model: ctx.step.model } : {}),
+        ...(ctx.keepOut ? { keepOut: ctx.keepOut } : {}),
         onSend: () => {
           sent = true;
         },
@@ -139,13 +207,16 @@ export function realRunners(service: FaradayService): StepRunners {
           output = result.output;
           applied = result.appliedChanges.map((change) => change.path);
           skipped = result.skipped;
+          usage = result.usage;
+          if (result.heldBack?.length) ctx.leftOut?.(result.heldBack);
         },
       }).catch((error: unknown) => {
         // Refused before the text left: nothing of the provider's allowance was used.
         if (!sent && error instanceof Error) Object.assign(error, { notSent: true });
+        if (applied.length > 0 && error instanceof Error) Object.assign(error, { applied });
         throw error;
       });
-      return { text, output, applied, skipped };
+      return { text, output, applied, skipped, succeeded: true, ...(usage ? { usage } : {}) };
     },
     hosted: async (providerId, ctx) => {
       const provider = service.config.config.models.providers.find((p) => p.id === providerId);
@@ -189,6 +260,10 @@ export function realRunners(service: FaradayService): StepRunners {
       const adapter = provider.kind === "anthropic"
         ? new AnthropicAdapter(provider.id, provider.baseUrl, model, provider.apiKeyEnv, provider.secretId, keyFor)
         : new OpenAiCompatibleAdapter(provider.id, provider.baseUrl, model, provider.apiKeyEnv, provider.secretId, keyFor);
+      const cap = service.config.config.spend.monthlyCapUsd;
+      const spent = service.store.sumModelCost(Math.floor(new Date(new Date().getFullYear(), new Date().getMonth(), 1).getTime() / 1000));
+      if (spent >= cap) return { ok: false, kind: "error", detail: `Monthly hosted spend cap reached ($${spent.toFixed(2)} of $${cap.toFixed(2)}).`, actual: { requests: 0, tokensIn: 0, tokensOut: 0, usd: 0 } };
+      const callStarted = Date.now();
       const response = await adapter.chat({
         messages: [{ role: "user", content: fence.text }],
         tools: [],
@@ -196,6 +271,17 @@ export function realRunners(service: FaradayService): StepRunners {
         mode: ctx.step.kind,
         privateMode: false,
         ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      });
+      service.store.addMetric({
+        id: newId("met"),
+        at: nowUnix(),
+        kind: "model_call",
+        name: adapter.model,
+        tokensIn: response.tokensIn,
+        tokensOut: response.tokensOut,
+        costUsd: response.costUsd,
+        durationMs: Date.now() - callStarted,
+        meta: { runId: ctx.runId, sessionId: ctx.sessionId, planId: ctx.plan.id },
       });
       return {
         ok: true,
@@ -243,6 +329,7 @@ export function realRunners(service: FaradayService): StepRunners {
     },
     local: async (ctx) => {
       if (ctx.signal?.aborted) throw new Error("cancelled by owner");
+      if (ctx.step.kind === "build" || ctx.step.kind === "web") return localWork(service, ctx);
       const role = ctx.step.kind === "review" ? "review" : ctx.step.kind === "plan" ? "plan" : "explore";
       const workspace = workspaceOfSession(service, ctx.sessionId);
       const text = await service.subagents.runSubagent(workspace, ctx.sessionId, ctx.runId, true, onThisComputer(service), ctx.prompt, role, !(ctx.plan.private || ctx.step.private));

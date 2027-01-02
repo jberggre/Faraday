@@ -58,8 +58,3 @@ export function allowanceText(w: { remainingFraction: number | null; basis: stri
   const from = w.basis === "reported" ? "from what the service reported" : "counting only what Faraday used";
   return { left: `${percentLeft(w.remainingFraction)}, ${from}`, limit };
 }
-
-/** Connected services, and installed ones not connected yet, go in the table; the rest are folded away. */
-export function splitPools<T extends { link: { state: string } }>(pools: T[]): { shown: T[]; folded: T[] } {
-  return { shown: pools.filter((p) => p.link.state !== "off"), folded: pools.filter((p) => p.link.state === "off") };
-}

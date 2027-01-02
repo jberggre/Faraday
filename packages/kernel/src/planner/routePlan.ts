@@ -1,10 +1,12 @@
 // Routes a validated plan step by step, in dependency order. Each routed step reserves its
 // estimate in the pools it draws on, so the next step sees the lower headroom.
 // Times are ISO string arguments; nothing here reads the system clock.
-import type { PlanStep, RoutedPlan, RoutedStep, RoutingPlan, StepKind, Units } from "@faraday/protocol";
+import type { PlanStep, RoleTarget, RoutedPlan, RoutedStep, RoutingPlan, StepKind, Units } from "@faraday/protocol";
 import { route, type Candidate, type RouteStep } from "../ledger/route.ts";
 import type { LedgerStore } from "../ledger/ledgerStore.ts";
 import type { RoutingConfig } from "../ledger/routingConfigTypes.ts";
+import { isSensitive, pathFor, roleForKind } from "../fleet/team.ts";
+import { JOB_REVIEW, reviewPools } from "./verify.ts";
 
 export type RoutePlanDeps = {
   ledger: LedgerStore;
@@ -90,11 +92,11 @@ export function routeSpread(step: RouteStep, candidates: Candidate[], load: Map<
   return route(step, candidates, cfg, now);
 }
 
-/** What this computer cannot do inside a plan: its plan steps only read. */
-export const LOCAL_CANNOT: Partial<Record<StepKind, string>> = {
-  build: "this computer can't change files inside a plan, so this part will not run; choose a provider or do it as a Build job",
-  web: "this computer can't look things up on the web inside a plan, so this part will not run",
-};
+/** The position and line a placed step goes by. A step on this computer follows the main model setting. */
+export function cardFor(kind: StepKind, provider: string, model: string): Pick<RoutedStep, "role" | "target"> {
+  const target: RoleTarget = provider === LOCAL ? { provider: "ollama", model: "@main", level: 1 } : { provider, model, level: 2 };
+  return { role: roleForKind(kind, []).id, target };
+}
 
 /** Routes one step among the given candidates and, when a provider is chosen, reserves its estimate. */
 function place(
@@ -117,9 +119,7 @@ function place(
     now,
   );
   if (!("model" in result)) {
-    const cannot = LOCAL_CANNOT[kind];
-    const reason = cannot ? `${result.reason}; ${cannot}` : result.reason;
-    return { provider: LOCAL, model: LOCAL, reason, estimate, reservedUnits: { ...ZERO_UNITS }, local: true };
+    return { provider: LOCAL, model: LOCAL, reason: result.reason, estimate, reservedUnits: { ...ZERO_UNITS }, local: true };
   }
   const expiresAt = new Date(Date.parse(now) + est.estDurationMs).toISOString();
   for (const pool of deps.ledger.windowsFor(result.choice, result.model, now)) {
@@ -138,6 +138,7 @@ function place(
 function withPlacement(step: PlanStep, placement: Placement): RoutedStep {
   return {
     ...step,
+    ...cardFor(step.kind, placement.provider, placement.model),
     provider: placement.provider,
     model: placement.model,
     reason: placement.reason,
@@ -147,44 +148,65 @@ function withPlacement(step: PlanStep, placement: Placement): RoutedStep {
 }
 
 /**
- * Routes every step. A `build` step gets a `review` step by a different provider when one is
- * above the fit floor and has headroom; otherwise the plan records `droppedVerify`.
+ * Routes every step, then adds the reviews `pathFor` asks for: a sensitive part is reviewed by itself before a later
+ * part starts, and a job of several parts gets one review of the whole. A review goes to a provider that did not
+ * build it. Where none can, the plan records `droppedVerify`.
  */
 export function routePlan(plan: RoutingPlan, deps: RoutePlanDeps, now: string): RoutedPlan {
   const routed: RoutedStep[] = [];
   const dropped: string[] = [];
   const usedIds = new Set(plan.steps.map((s) => s.id));
+  const ordered = orderSteps(plan.steps);
+  const parts = ordered.filter((s) => s.kind === "build").length;
+  const builds: RoutedStep[] = [];
+  /** Reviews that every later part waits for. */
+  const gates: string[] = [];
 
-  for (const step of orderSteps(plan.steps)) {
-    const main = place(deps, plan, step.id, step.kind, liveCandidates(deps, now), now, sideBySide(step, routed), step.private);
-    routed.push(withPlacement(step, main));
+  const freshId = (base: string): string => {
+    let id = base;
+    for (let suffix = 2; usedIds.has(id); suffix++) id = `${base}-${suffix}`;
+    usedIds.add(id);
+    return id;
+  };
+
+  const review = (id: string, title: string, covered: RoutedStep[], label: string): RoutedStep | null => {
+    const sent = covered.filter((step) => step.provider !== LOCAL);
+    const held = covered.some((step) => step.private);
+    const after: PlanStep = { id, title, kind: "review", dependsOn: covered.map((step) => step.id), ...(held ? { private: true } : {}) };
+    let placed: Placement | undefined;
+    for (const pool of reviewPools(liveCandidates(deps, now), sent.map((step) => step.provider))) {
+      placed = place(deps, plan, id, "review", pool, now, sideBySide(after, routed), held);
+      if (!placed.local) break;
+    }
+    if (placed === undefined || placed.local) {
+      dropped.push(`${label}: no other provider above the fit floor could review it (${placed?.reason})`);
+      return null;
+    }
+    const shared = sent.some((step) => step.provider === placed.provider);
+    return withPlacement(after, shared ? { ...placed, reason: `${placed.reason}; it also built part of this job` } : placed);
+  };
+
+  for (const step of ordered) {
+    const waits = step.kind === "build" ? gates.filter((id) => !step.dependsOn.includes(id)) : [];
+    const next = waits.length > 0 ? { ...step, dependsOn: [...step.dependsOn, ...waits] } : step;
+    const main = place(deps, plan, step.id, step.kind, liveCandidates(deps, now), now, sideBySide(next, routed), step.private);
+    const placed = withPlacement(next, main);
+    routed.push(placed);
     if (step.kind !== "build") continue;
+    builds.push(placed);
+    // With one part, the task is that part, so what the task says is sensitive counts too.
+    if (!isSensitive("", parts === 1 ? `${step.title}\n${plan.task}` : step.title)) continue;
+    const check = review(freshId(`${step.id}-verify`), `Review: ${step.title}`.slice(0, MAX_TITLE_LENGTH), [placed], step.id);
+    if (check) {
+      routed.push(check);
+      gates.push(check.id);
+    }
+  }
 
-    if (main.local) {
-      dropped.push(`${step.id}: no review, the build did not go to a provider (${main.reason})`);
-      continue;
-    }
-    const others = liveCandidates(deps, now).filter((c) => c.providerId !== main.provider);
-    let verifyId = `${step.id}-verify`;
-    let suffix = 2;
-    while (usedIds.has(verifyId)) {
-      verifyId = `${step.id}-verify-${suffix++}`;
-    }
-    usedIds.add(verifyId);
-    const after: PlanStep = { id: verifyId, title: "", kind: "review", dependsOn: [step.id] };
-    const verify = place(deps, plan, verifyId, "review", others, now, sideBySide(after, routed), step.private);
-    if (verify.local) {
-      dropped.push(`${step.id}: no other provider above the fit floor could review it (${verify.reason})`);
-      continue;
-    }
-    const verifyStep: PlanStep = {
-      id: verifyId,
-      title: `Review: ${step.title}`.slice(0, MAX_TITLE_LENGTH),
-      kind: "review",
-      dependsOn: [step.id],
-      ...(step.private ? { private: true } : {}),
-    };
-    routed.push(withPlacement(verifyStep, verify));
+  // One part alone is its own job, so a sensitive one has had its review above.
+  if (pathFor({ parts, filesChanged: 0, touches: [] }).review === "job") {
+    const check = review(freshId(JOB_REVIEW), "Review the whole job", builds, "the whole job");
+    if (check) routed.push(check);
   }
 
   const out: RoutedPlan = {

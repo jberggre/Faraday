@@ -211,6 +211,8 @@ test("helper proof passes, review runs in a copy and leaves the workspace unchan
     assert.ok(env.service.store.listAudit(80).some((entry) => entry.kind === "helper.delegate"));
     const events = env.service.store.listEvents(result.sessionId);
     assert.ok(events.some((event) => event.type === "note" && event.data.kind === "helper" && event.data.mode === "review"));
+    // The chat remembers the answer: the history a model is given is built from these events.
+    assert.deepEqual(events.filter((event) => event.type === "assistant.message").map((event) => event.data.text), [result.result]);
     assert.ok(env.service.store.listArtifacts(result.sessionId).some((artifact) => artifact.kind === "report"));
   });
 });

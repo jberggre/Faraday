@@ -41,11 +41,11 @@ test("a saved plan reads back unchanged", () => {
   db.close();
 });
 
-test("the routing_plan, routing_plan_session, and routing_plan_last_run tables come in by ledger version 6", () => {
+test("the routing_plan, routing_plan_session, and routing_plan_last_run tables come in by ledger version 7", () => {
   const { db } = freshStore();
-  assert.equal(LEDGER_VERSION, 6);
+  assert.equal(LEDGER_VERSION, 10);
   const row = db.prepare("SELECT version FROM ledger_meta LIMIT 1").get() as { version: number };
-  assert.equal(row.version, 6);
+  assert.equal(row.version, 10);
   const cols = db.prepare("PRAGMA table_info(routing_plan)").all() as Array<{ name: string }>;
   assert.ok(cols.some((c) => c.name === "id"));
   const sCols = db.prepare("PRAGMA table_info(routing_plan_session)").all() as Array<{ name: string }>;

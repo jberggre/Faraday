@@ -232,6 +232,25 @@ export function recordLimitReset(ledger: LedgerStore, poolId: string, resetAt: s
   }, log, "limit reset");
 }
 
+const UNKNOWN_RESET_BLOCK_MS = 30 * 60_000;
+
+/** Keeps a provider that hit its limit out until the reset, or for 30 minutes when none still ahead was named. */
+export function blockAfterLimit(ledger: LedgerStore, provider: string, resetAt: string | undefined, now: string, log?: Log, model?: string): void {
+  try {
+    const at = canonicalIso(now);
+    const named = resetAt === undefined ? undefined : canonicalIso(resetAt);
+    // A reset already past says nothing about when the provider is back.
+    const until = named !== undefined && named > at ? named : new Date(Date.parse(at) + UNKNOWN_RESET_BLOCK_MS).toISOString();
+    // When agy's model was not named and one of its two pools is already held, holding all of it would close the other.
+    if (provider === "agy" && (!model || model === "*") && ledger.blockedUntil(provider, at) !== null) return;
+    // The first notice of a limit says how much the window held. Later ones, while still blocked, say nothing new.
+    if (ledger.blockedUntil(provider, at, model) === null) ledger.noteLimit(provider, named, at);
+    ledger.block(provider, until, "limit", model);
+  } catch (error) {
+    safeLog(log, `provider block not recorded (${error instanceof Error ? error.name : "error"})`);
+  }
+}
+
 export type LimitErrorInput = { provider: string; model: string; at: string; idemKey: string; resetAt?: string };
 
 /**
@@ -244,6 +263,7 @@ export function recordLimitError(ledger: LedgerStore, e: LimitErrorInput, log?: 
     const result = ledger.recordUsage({ idemKey: e.idemKey, at, provider: e.provider, model: e.model, stepKind: "chat",
       source: "limit-error", requests: 1, tokensIn: 0, tokensOut: 0, usd: 0 });
     if (result === "recorded") {
+      blockAfterLimit(ledger, e.provider, e.resetAt, at, log, e.model);
       for (const pool of ledger.windowsFor(e.provider, e.model, at)) recordLimitReset(ledger, pool.poolId, e.resetAt, at, log);
     }
     return result;

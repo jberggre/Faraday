@@ -14,7 +14,9 @@ export function computerOnly(approval: Approval): string | null {
   const online = action.kind === "network" || action.tool.startsWith("mcp__") || action.args?.network === true;
   if (online || ONLINE_TOOLS.has(action.tool)) return "This sends work online, so it can only be allowed at your computer. You can still deny it here.";
   // It would go on running after the phone was removed.
-  if (action.tool === "schedule_task" || action.tool === "watch") return "A task that runs later can only be set up at your computer. You can still deny it here.";
+  if (action.tool === "schedule_task" || action.tool === "watch" || action.tool === "mission") return "A task that runs later can only be set up at your computer. You can still deny it here.";
+  // These are still there after the phone is removed.
+  if (action.tool === "memory_add" || action.tool === "remind") return "Something Faraday keeps for later can only be saved at your computer. You can still deny it here.";
   if (action.effects.atComputer) return "This reaches outside the project or sends your files out, so it can only be allowed at your computer. You can still deny it here.";
   return null;
 }

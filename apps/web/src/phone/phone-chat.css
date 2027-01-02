@@ -1,0 +1,38 @@
+/* The chat screen: bubbles, and the pill-shaped message box. Scoped under .ph-app. */
+
+.ph-app .ph-stream { display: flex; flex-direction: column; gap: 10px; }
+.ph-app .ph-stamp { align-self: center; margin: 8px 0 2px; padding: 3px 12px; border-radius: 999px; color: var(--muted); font-size: 12px; font-weight: 550; }
+.ph-app .ph-bubble { max-width: 88%; min-width: 0; padding: 13px 17px; border: 1px solid var(--border); font-size: 15px; line-height: 1.54; overflow-wrap: anywhere; white-space: pre-wrap; }
+.ph-app .ph-bubble.is-faraday { align-self: flex-start; white-space: normal; border-radius: 24px 24px 24px 8px; background: var(--surface-solid); }
+.ph-app .ph-bubble.is-you { align-self: flex-end; max-width: 82%; border-radius: 24px 24px 8px 24px; background: var(--ember-soft); border-color: var(--ph-ember-edge); }
+.ph-app .ph-bubble.is-problem { align-self: flex-start; border-radius: 22px; background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
+.ph-app .ph-bubble .fa-copy { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+.ph-app .ph-bubble > .fa-copy { margin-top: 8px; }
+.ph-app .ph-bubble .fa-code-wrap .fa-code { padding-right: 96px; min-height: 54px; }
+.ph-app .ph-working { align-self: flex-start; display: inline-flex; align-items: center; gap: 9px; padding: 10px 16px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-solid); color: var(--muted); font-size: 13.5px; }
+.ph-app .ph-continue { align-self: flex-start; }
+.ph-app .ph-waiting-chip { align-self: flex-start; }
+
+/* The message box sits between the messages and the bottom row, so the keyboard never covers it. */
+.ph-app .ph-composer-wrap { flex: none; padding: 4px calc(12px + var(--ph-safe-right)) 6px calc(12px + var(--ph-safe-left)); }
+.ph-app .ph-composer-wrap > * { max-width: 660px; margin-left: auto; margin-right: auto; }
+.ph-app .ph-composer-problem { margin-bottom: 6px; }
+.ph-app .ph-composer { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px 8px; border: 1px solid var(--border-strong); border-radius: 30px; background: var(--surface-solid); box-shadow: var(--shadow-soft); }
+.ph-app .ph-composer:focus-within { border-color: var(--ember); box-shadow: 0 0 0 2px var(--ember-soft); }
+.ph-app .ph-composer textarea, .ph-app .ph-composer textarea:focus { display: block; width: 100%; height: 46px; min-height: 46px; max-height: 120px; padding: 10px 12px 4px; border: 0; border-radius: 0; background: transparent; box-shadow: none; outline: none; color: var(--text); font-size: 16px; line-height: 1.45; resize: none; }
+.ph-app .ph-composer textarea::placeholder { color: var(--muted); }
+.ph-app .ph-composer-actions { display: flex; align-items: center; gap: 6px; }
+.ph-app .ph-composer .ph-round { box-shadow: none; }
+.ph-app .ph-model { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
+.ph-app .ph-model .fa-model-picker { display: flex; width: 100%; min-width: 0; margin: 0; padding: 0; border: 0; background: transparent; }
+.ph-app .ph-model .fa-select-label { display: none; }
+.ph-app .ph-model select, .ph-app .ph-model select:focus { width: 100%; min-width: 0; height: 46px; min-height: 46px; padding: 0 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); box-shadow: none; color: var(--text-soft); font-size: 13px; font-weight: 550; text-overflow: ellipsis; }
+.ph-app .ph-model select:focus-visible { outline: 2px solid var(--ember-strong); outline-offset: 2px; }
+.ph-app .ph-model .fa-picker-warning { display: block; margin-top: 4px; font-size: 12px; color: var(--warn); }
+
+@media (min-width: 600px) {
+  .ph-app .ph-composer-wrap { padding-left: 16px; padding-bottom: calc(12px + var(--ph-safe-bottom)); }
+}
+.ph-app.is-keyboard .ph-composer-wrap { padding-bottom: 8px; }
+.ph-app .ph-pinned { position: sticky; top: 0; z-index: 1; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.ph-app .ph-pinned:empty { display: none; }

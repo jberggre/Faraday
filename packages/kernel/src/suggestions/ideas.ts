@@ -11,6 +11,8 @@ export const MAX_IDEAS = 8;
 export const SHOW_SCORE = 3.5;
 /** And before a draft is made without asking, where the owner has turned that on. */
 export const DRAFT_SCORE = 4;
+/** The stricter bar: this average, and no less than 4 for being useful and certain. */
+export const STRICT_SCORE = 4;
 
 // The model offers these. The other kinds are offered by fixed rules only.
 const MAKERS: Maker[] = ["none", "files", "code", "design"];
@@ -24,6 +26,12 @@ export interface ThinkInput {
   profile: string[];
   past: Suggestion[];
   today: string;
+  /** The owner's open goals. */
+  goals?: string[];
+  /** The stricter bar: fewer, better ideas, and none is a good answer. */
+  strict?: boolean;
+  /** Why the owner said no, by idea id. */
+  reasons?: Record<string, string>;
 }
 
 export function extractList(text: string): Array<Record<string, unknown>> {
@@ -99,8 +107,8 @@ ${input.facts.map((f, i) => `${i + 1}. ${f.text}`).join("\n")}
 
 About the owner:
 ${input.profile.length ? input.profile.map((p) => `- ${p}`).join("\n") : "- Nothing saved yet."}
-${liked.length ? `\nThey used these earlier ideas:\n${liked.map((s) => `- ${s.title}`).join("\n")}\n` : ""}${refused.length ? `\nThey did not want these:\n${refused.map((s) => `- ${s.title}`).join("\n")}\n` : ""}
-Find up to ${MAX_IDEAS} ways to help. Look across everything: things that are broken and may have gone unnoticed, work or files at risk, requests that were planned but never built, chances coming up, chores you could take over. Do not stay in one area. Prefer a few that matter over many that do not.
+${input.goals?.length ? `\nTheir goals. An idea that moves one of these forward is worth more:\n${input.goals.map((g) => `- ${g}`).join("\n")}\n` : ""}${liked.length ? `\nThey used these earlier ideas:\n${liked.map((s) => `- ${s.title}`).join("\n")}\n` : ""}${refused.length ? `\nThey did not want these:\n${refused.map((s) => `- ${s.title}${input.reasons?.[s.id] ? ` (they said: ${input.reasons[s.id]})` : ""}`).join("\n")}\n` : ""}
+Find up to ${MAX_IDEAS} ways to help. Look across everything: things that are broken and may have gone unnoticed, work or files at risk, requests that were planned but never built, chances coming up, chores you could take over. Do not stay in one area. Prefer a few that matter over many that do not.${input.strict ? " Most days there is little worth saying. An empty list is a good answer." : ""}
 
 Rules:
 - Every idea rests on facts above. List their numbers.
@@ -231,6 +239,7 @@ Reply with only a JSON list with one item per suggestion: [{"n": 1, "useful": 4,
     if (parts.some((p) => !(p >= 1 && p <= 5))) return 0;
     // A guess is never shown, however useful it would be if true.
     if (parts[1] < 3) return 0;
+    if (input.strict && (parts[0] < 4 || parts[1] < 4)) return 0;
     // Neither is one the owner would not understand. Small models sometimes leave this score out, and that is not a no.
     if (row.clear !== undefined && !(Number(row.clear) >= 3)) return 0;
     return parts.reduce((a, b) => a + b, 0) / 3;
@@ -265,6 +274,6 @@ export async function findIdeas(chat: Chat, input: ThinkInput, now: number): Pro
         updatedAt: now,
       };
     })
-    .filter((s) => s.score >= SHOW_SCORE)
+    .filter((s) => s.score >= (input.strict ? STRICT_SCORE : SHOW_SCORE))
     .sort((a, b) => b.score - a.score);
 }

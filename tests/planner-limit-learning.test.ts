@@ -59,7 +59,7 @@ test("PlanService with learnLimits marks the pool full until the reset, once, wi
   const db = new DatabaseSync(":memory:");
   migrateLedger(db);
   seedRoutingConfig(db, NOW);
-  const reply = JSON.stringify({ steps: [{ id: "s1", title: "Summarize this", kind: "research", dependsOn: [] }] });
+  const reply = JSON.stringify({ steps: [{ id: "s1", title: "Summarize this", kind: "review", dependsOn: [] }] });
   const service = new PlanService({
     db,
     plannerModel: () => async () => reply,
@@ -83,7 +83,7 @@ test("PlanService without learnLimits writes no correction", async () => {
   const db = new DatabaseSync(":memory:");
   migrateLedger(db);
   seedRoutingConfig(db, NOW);
-  const reply = JSON.stringify({ steps: [{ id: "s1", title: "Summarize this", kind: "research", dependsOn: [] }] });
+  const reply = JSON.stringify({ steps: [{ id: "s1", title: "Summarize this", kind: "review", dependsOn: [] }] });
   const service = new PlanService({
     db, plannerModel: () => async () => reply, readyProviders: () => new Set(["copilot"]),
     runners: runners("usage limit reached, try again in 2h"),

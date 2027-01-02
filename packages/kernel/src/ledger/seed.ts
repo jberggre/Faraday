@@ -77,7 +77,7 @@ const SEED_POOLS: SeedPool[] = [
     ],
   },
   // Antigravity publishes no number ("a meaningful quota"), so its pool carries no window.
-  { id: "pool-agy-free", label: "Antigravity free", members: ["agy"], windows: [] },
+  { id: "pool-agy-free", label: "Antigravity", kind: "subscription", members: ["agy"], windows: [] },
 ];
 
 function seedRouting(db: DatabaseSync, now: string): void {
@@ -139,4 +139,6 @@ function seedPools(db: DatabaseSync): void {
 export function seedRoutingConfig(db: DatabaseSync, now: string): void {
   seedRouting(db, now);
   seedPools(db);
+  // The first name said "free", which is wrong for a paid plan.
+  db.prepare("UPDATE pool SET label = 'Antigravity' WHERE id = 'pool-agy-free' AND label = 'Antigravity free'").run();
 }

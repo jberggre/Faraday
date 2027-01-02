@@ -1,7 +1,8 @@
 // The faster engine: llama.cpp behind llama-swap, holding the same main model as Ollama with its busiest parts on the card.
 // It needs most of the graphics card, and the two engines do not know about each other. So Faraday uses one at a time:
 // before a call it makes the other one let go of what Faraday loaded there. When the faster one can't be used, the call
-// goes to Ollama, and so do the calls of the next ten minutes.
+// goes to Ollama, and so do the calls of the next ten minutes. Too little free memory is often over sooner, so after
+// that reason a later call looks at the memory again and goes back when there is room.
 
 import type { FarConfig } from "@faraday/protocol";
 import { freeCardMib } from "./gpuTurns.ts";
@@ -18,13 +19,13 @@ export const DEFAULT_FAST_ENGINE: Readonly<FastEngineSettings> = {
   url: "http://127.0.0.1:8080/v1",
   model: "",
   replaces: "",
-  contextWindow: 32_768,
+  contextWindow: 65_536,
   needsMib: 13_000,
 };
 
 const PROBE_MS = 2500;
 /** Pauses and limits. Tests make them shorter. */
-export const FAST_ENGINE_TIMINGS = { pollMs: 250, letGoMs: 60_000, roomMs: 30_000, restMs: 10 * 60_000 };
+export const FAST_ENGINE_TIMINGS = { pollMs: 250, letGoMs: 60_000, roomMs: 30_000, restMs: 10 * 60_000, coolMs: 30_000 };
 
 export function mergeFastEngine(current: FastEngineSettings, patch: unknown): FastEngineSettings {
   if (!patch || typeof patch !== "object") return current;
@@ -195,21 +196,34 @@ export async function releaseForRender(ollamaUrl: string, signal?: AbortSignal):
   }
 }
 
+type Loaded = { models?: Array<{ name?: string; size_vram?: number }> };
+const loadedInOllama = async (ollamaUrl: string): Promise<Array<{ name: string; bytes: number }>> =>
+  ((await getJson<Loaded>(`${ollamaUrl}/api/ps`))?.models ?? []).filter((model) => model.size_vram !== 0).map((model) => ({ name: normalizeModelName(model.name ?? ""), bytes: model.size_vram ?? 0 }));
+
+/** True when the card would have room once Ollama lets go of Faraday's own model. Changes nothing. */
+async function wouldFit(fast: FastEngineSettings, ollamaUrl: string): Promise<boolean> {
+  const held = await loadedInOllama(ollamaUrl);
+  if (held.some((model) => !isOurs(model.name) && model.name !== fast.replaces)) return false;
+  const free = await freeCardMib();
+  return free !== null && free + held.reduce((sum, model) => sum + model.bytes / 1_048_576, 0) >= fast.needsMib;
+}
+
+/** Why the faster engine can't be used now. `short` is the one reason that often passes by itself. */
+type NoRoom = { why: string; short?: boolean };
+
 /** Makes room for the faster engine. Returns why it can't be used now, or null when it can. */
-async function makeRoom(fast: FastEngineSettings, ollamaUrl: string, signal?: AbortSignal): Promise<string | null> {
+async function makeRoom(fast: FastEngineSettings, ollamaUrl: string, signal?: AbortSignal): Promise<NoRoom | null> {
   const loaded = await loadedInSwap(fast.url);
-  if (!loaded) return "it does not answer";
+  if (!loaded) return { why: "it does not answer" };
   if (loaded.includes(fast.model)) return null;
   // Loading would push out a model that another program is using. An entry Faraday used before may go.
   const other = loaded.find((model) => !entries.has(keyOf({ url: fast.url, model })));
-  if (other) return `another program is using ${other} there`;
+  if (other) return { why: `another program is using ${other} there` };
 
-  type Loaded = { models?: Array<{ name?: string; size_vram?: number }> };
-  const onCard = async (): Promise<string[]> =>
-    ((await getJson<Loaded>(`${ollamaUrl}/api/ps`))?.models ?? []).filter((model) => model.size_vram !== 0).map((model) => normalizeModelName(model.name ?? ""));
+  const onCard = async (): Promise<string[]> => (await loadedInOllama(ollamaUrl)).map((model) => model.name);
   const held = await onCard();
   const foreign = held.find((name) => !isOurs(name) && name !== fast.replaces);
-  if (foreign) return `another program is using ${foreign} in Ollama`;
+  if (foreign) return { why: `another program is using ${foreign} in Ollama` };
   // Ollama finishes a reply in progress before it unloads.
   for (const model of held) {
     await fetch(`${ollamaUrl}/api/generate`, {
@@ -221,11 +235,11 @@ async function makeRoom(fast: FastEngineSettings, ollamaUrl: string, signal?: Ab
       .then((res) => res.body?.cancel())
       .catch(() => undefined);
   }
-  if (held.length > 0 && !(await until(async () => (await onCard()).length === 0, FAST_ENGINE_TIMINGS.letGoMs, signal))) return "Ollama did not let go of the card";
+  if (held.length > 0 && !(await until(async () => (await onCard()).length === 0, FAST_ENGINE_TIMINGS.letGoMs, signal))) return { why: "Ollama did not let go of the card" };
   // Memory comes free a little later than the engines say. Without a number from the driver, just try.
   let free: number | null = null;
   const room = await until(async () => (free = await freeCardMib()) === null || free >= fast.needsMib, FAST_ENGINE_TIMINGS.roomMs, signal);
-  return room ? null : `the card has ${free} MB free and it needs ${fast.needsMib}`;
+  return room ? null : { why: `the card has ${free} MB free and it needs ${fast.needsMib}`, short: true };
 }
 
 /** The models llama-swap offers, or null when it does not answer. Only asked on this computer. */
@@ -385,6 +399,8 @@ async function askSwap(fast: FastEngineSettings, request: ModelRequest, think: b
 
 /** Until when the faster engine is left alone, by address and model. Kept while Faraday runs. */
 const restUntil = new Map<string, number>();
+/** After too little memory: when to look again, and how often in a row that was the reason. */
+const shortOfRoom = new Map<string, { lookAt: number; times: number }>();
 
 /** The main model on the faster engine, or in Ollama while that one can't be used. Both are on this computer. */
 export class FastLocalAdapter implements ModelAdapter {
@@ -427,6 +443,14 @@ export class FastLocalAdapter implements ModelAdapter {
     return this.slow.available();
   }
 
+  /** Ends the rest early when it was for memory and there is room again. */
+  private async lookAgain(): Promise<void> {
+    const short = shortOfRoom.get(this.key);
+    if (!this.resting || !short || Date.now() < short.lookAt) return;
+    if (await wouldFit(this.fast, this.slow.baseUrl)) restUntil.delete(this.key);
+    else short.lookAt = Date.now() + FAST_ENGINE_TIMINGS.coolMs;
+  }
+
   /** True when the next call does not have to load the model first. */
   async loaded(): Promise<boolean> {
     return !this.resting && ((await loadedInSwap(this.fast.url)) ?? []).includes(this.fast.model);
@@ -438,22 +462,35 @@ export class FastLocalAdapter implements ModelAdapter {
 
   async chat(request: ModelRequest, onDelta?: (delta: string) => void): Promise<ModelResponse> {
     // The faster engine is set up for text only, so a request with a picture goes to the same model in Ollama.
-    if (this.resting || request.messages.some((message) => message.images?.length)) return this.slow.chat(request, onDelta);
+    if (request.messages.some((message) => message.images?.length)) return this.slow.chat(request, onDelta);
+    await this.lookAgain();
+    if (this.resting) return this.slow.chat(request, onDelta);
     assertMaySend({ kind: "local", model: this.fast.model, baseUrl: this.fast.url }, request.messages);
     const done = await holdCard("fast", request.signal);
-    let why: string | null;
+    let refused: NoRoom | null;
     try {
-      why = await makeRoom(this.fast, this.slow.baseUrl, request.signal);
-      if (why === null) return await askSwap(this.fast, request, request.think !== false && this.thinkFor.includes(request.mode), this.timeoutMs, onDelta);
+      refused = await makeRoom(this.fast, this.slow.baseUrl, request.signal);
+      if (refused === null) {
+        const reply = await askSwap(this.fast, request, request.think !== false && this.thinkFor.includes(request.mode), this.timeoutMs, onDelta);
+        shortOfRoom.delete(this.key);
+        return reply;
+      }
     } catch (error) {
       if (!(error instanceof EngineDownError)) throw error;
-      why = error.message;
+      refused = { why: error.message };
     } finally {
       done();
     }
     restUntil.set(this.key, Date.now() + FAST_ENGINE_TIMINGS.restMs);
     const minutes = Math.round(FAST_ENGINE_TIMINGS.restMs / 60_000);
-    await request.onSwitch?.(`The faster engine can't be used now: ${why}. Going on with ${this.slow.model} in Ollama, and trying the faster one again in ${minutes} minutes.`);
+    let again = `in ${minutes} minutes`;
+    if (refused.short) {
+      // Longer each time, so that memory that stays short does not have the engines taking turns.
+      const times = (shortOfRoom.get(this.key)?.times ?? 0) + 1;
+      shortOfRoom.set(this.key, { lookAt: Date.now() + Math.min(FAST_ENGINE_TIMINGS.restMs, FAST_ENGINE_TIMINGS.coolMs * 2 ** (times - 1)), times });
+      again = `when the card has room, or in ${minutes} minutes at the latest`;
+    } else shortOfRoom.delete(this.key);
+    await request.onSwitch?.(`The faster engine can't be used now: ${refused.why}. Going on with ${this.slow.model} in Ollama, and trying the faster one again ${again}.`);
     return this.slow.chat(request, onDelta);
   }
 }

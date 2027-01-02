@@ -11,6 +11,7 @@ import type { Store } from "./store.ts";
 import { getHelperAdapter } from "./helperRegistry.ts";
 import type { HelperAdapter, HelperTaskMode } from "./helperRegistry.ts";
 import { normalizeHelperTaskMode } from "./helperRegistry.ts";
+import { heldRefusal } from "./helperAllowance.ts";
 import { runHelperTask } from "./orchestrator.ts";
 import type { HelperChange } from "./orchestrator.ts";
 import { hasSymlinkComponent } from "./orchestrator.ts";
@@ -18,6 +19,7 @@ import { isProtectedWrite } from "./policy.ts";
 import { nobodyToAsk, screenPerson } from "./askWords.ts";
 import { type FencePolicy, checkOutbound, policyOf } from "./fenceFloor.ts";
 import { copyWorkspaceFiltered } from "./helperCopy.ts";
+import { heldIn } from "./heldFiles.ts";
 import { isNotUtf8 } from "./utf8File.ts";
 
 export interface LaneDeps {
@@ -39,8 +41,9 @@ export interface LaneStartInput {
 
 // Staging copy for a lane: secret file names are left out and nothing else is changed here.
 // The helper run that sends the copy redacts key values before the model or helper sees them.
-function copyForLane(source: string, policy: FencePolicy): string {
-  return copyWorkspaceFiltered(source, policy, { fenceContent: false, redact: false }).dest;
+function copyForLane(source: string, policy: FencePolicy, keepOut: ReadonlySet<string>): { dest: string; note: string[] } {
+  const { dest, heldBack } = copyWorkspaceFiltered(source, policy, { fenceContent: false, redact: false, keepOut });
+  return { dest, note: heldBack.length ? [`Left out, because they were written from your own files: ${heldBack.join(", ")}`] : [] };
 }
 
 function diffText(changes: HelperChange[]): string {
@@ -73,7 +76,8 @@ function writeAtomic(full: string, content: string): void {
   }
 }
 
-function parseUsage(output: string): { tokens: number; costUsd: number } {
+/** For a helper that prints plain text and states its own figures. */
+function statedUsage(output: string): { tokens: number; costUsd: number } {
   let tokens = 0;
   let costUsd = 0;
   const tokenMatch = /(?:^|\n)\s*(?:total\s+)?tokens?\s*[:=]\s*([\d,]+)/i.exec(output);
@@ -115,6 +119,8 @@ export class LaneManager {
     if (!helper) throw new Error(`Unknown helper: ${input.helperId}`);
     if (helper.blockedReason) throw new Error(`${helper.name} is blocked: ${helper.blockedReason}`);
     if (!helper.canDelegate) throw new Error(`${helper.name} is not proved for delegation. Run: faraday fleet prove ${helper.id}`);
+    const held = heldRefusal(this.deps.config.dataDir, helper.id, helper.name);
+    if (held) throw new Error(held);
     const adapter = getHelperAdapter(helper.id);
     if (!adapter) throw new Error(`No adapter for helper ${helper.id}.`);
     const cap = Math.max(1, Math.min(6, this.deps.config.config.harness.helperConcurrency));
@@ -123,7 +129,7 @@ export class LaneManager {
     const score = this.scoreboard().find((item) => item.helperId === helper.id);
     if (score?.circuitOpen) throw new Error(`Circuit breaker is open for ${helper.name} after 3 consecutive failures. Wait for cooldown or reset.`);
     const mode: HelperTaskMode = normalizeHelperTaskMode(input.mode);
-    const laneDir = copyForLane(workspace.path, policy);
+    const { dest: laneDir, note } = copyForLane(workspace.path, policy, heldIn(this.deps.store, workspace.path));
     const now = nowUnix();
     const lane: LaneRecord = {
       id: newId("lane"),
@@ -137,7 +143,7 @@ export class LaneManager {
       output: "",
       changedFiles: [],
       diff: "",
-      skipped: [],
+      skipped: note,
       worktreePath: laneDir,
       durationMs: 0,
       createdAt: now,
@@ -146,7 +152,7 @@ export class LaneManager {
     this.deps.store.createLane(lane);
     this.deps.audit("lane.start", `Started lane "${lane.title}" with ${helper.name}`, { data: { laneId: lane.id, helperId: helper.id, mode } });
     this.emit(lane, "lane.created", { status: "running" });
-    void this.execute(lane.id, adapter, workspace, laneDir, prompt, mode);
+    void this.execute(lane.id, adapter, workspace, laneDir, prompt, mode, note);
     return lane;
   }
 
@@ -182,7 +188,7 @@ export class LaneManager {
     }
   }
 
-  private async execute(laneId: string, adapter: HelperAdapter, workspace: Workspace, laneDir: string, prompt: string, mode: HelperTaskMode): Promise<void> {
+  private async execute(laneId: string, adapter: HelperAdapter, workspace: Workspace, laneDir: string, prompt: string, mode: HelperTaskMode, note: string[]): Promise<void> {
     const started = Date.now();
     try {
       const result = await runHelperTask(adapter, {
@@ -194,17 +200,17 @@ export class LaneManager {
       });
       const changes = result.appliedChanges;
       const ok = result.ok;
-      const usage = parseUsage(result.output);
+      if (result.allowanceNote) this.deps.audit("helper.paid_use", result.allowanceNote, { data: { laneId, helperId: adapter.id } });
       const updated = this.deps.store.updateLane(laneId, {
         status: ok ? "done" : "failed",
         output: result.output,
         changedFiles: result.changedFiles,
         diff: diffText(changes),
-        skipped: result.skipped,
+        skipped: [...note, ...result.skipped],
         changes,
         durationMs: Date.now() - started,
-        tokens: usage.tokens,
-        costUsd: usage.costUsd,
+        // A subscription run costs nothing extra, so JSON usage carries no cost.
+        ...(result.usage ? { tokens: (result.usage.tokensIn ?? 0) + (result.usage.tokensOut ?? 0), costUsd: 0 } : statedUsage(result.output)),
         error: ok ? undefined : result.detail ?? "Helper lane failed.",
         finishedAt: nowUnix(),
       });

@@ -37,20 +37,48 @@ export function stlBounds(text: string): Bounds {
   return { min, max, triangles: points / 3 };
 }
 
+/** OpenSCAD still reads a file when these two get a file name without a name=, in any position. `code` has its strings emptied. */
+function extrudeReadsFile(code: string): boolean {
+  for (const call of code.matchAll(/(?<![A-Za-z_$])(?:linear|rotate)_extrude\s*\(/g)) {
+    const args: string[] = [""];
+    let depth = 0;
+    for (const char of code.slice(call.index + call[0].length)) {
+      if (depth === 0 && char === ")") break;
+      if ("([{".includes(char)) depth++;
+      else if (")]}".includes(char)) depth--;
+      if (depth === 0 && char === ",") args.push("");
+      else args[args.length - 1] += char;
+    }
+    // Allowed: name = value, an empty slot, or a plain number written first.
+    if (args.some((arg, n) => !/^\s*(?:\$?\w+\s*=(?!=)|$)/.test(arg) && !(n === 0 && /^\s*[\d.]+\s*$/.test(arg)))) return true;
+  }
+  return false;
+}
+
 /** Problems that can be seen in the source before anything runs. */
 export function sourceProblems(source: string, colors: number): string[] {
   const problems: string[] = [];
   if (source.length > MAX_SOURCE_CHARS) problems.push("The design is too long. Make it simpler.");
+  // OpenSCAD reads "1.5include" as a number and then include, so a digit in front does not make a word.
   // Text and comments are taken out together, so a comment mark inside quotes cannot hide a command.
   const code = source.replace(/"(?:\\[\s\S]|[^"\\])*"|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (part) => (part.startsWith('"') ? '""' : " "));
-  if (/\b(include|use)\s*</.test(code) || /\b(import|surface)\s*\(/.test(code) || /\bfile\s*=/.test(code)) {
+  if (/(?<![A-Za-z_$])(include|use)\s*</.test(code) || /(?<![A-Za-z_$])(import|surface)\s*\(/.test(code) || /\bfile\s*=/.test(code)
+    // Older names that read a file too.
+    || /(?<![A-Za-z_$])(?:import_(?:stl|off|dxf)|dxf_(?:linear|rotate)_extrude)\s*\(/.test(code)) {
     problems.push("Do not use include, use, import, surface or file. Everything must be drawn in this file.");
+  }
+  if (extrudeReadsFile(code)) {
+    problems.push("Name the arguments of linear_extrude and rotate_extrude, for example linear_extrude(height = 4).");
   }
   for (const name of SHAPE_NAMES) {
     if (new RegExp(`\\bmodule\\s+${name}\\s*\\(`).test(code)) problems.push(`Module ${name} is already there. Use it as it is, or give yours another name.`);
   }
   for (let n = 1; n <= colors; n++) {
     if (!new RegExp(`\\bmodule\\s+color${n}\\s*\\(\\s*\\)`).test(code)) problems.push(`Module color${n}() is missing.`);
+  }
+  // Only color1() to color<colors>() are drawn, so anything in a further one would silently be left out.
+  for (const [, n] of code.matchAll(/\bmodule\s+color(\d+)\s*\(/g)) {
+    if (Number(n) > colors) problems.push(`There are only ${colors} colors, so module color${n}() would not be printed. Draw those shapes in one of the others.`);
   }
   return problems;
 }
@@ -68,14 +96,15 @@ export function wrapSource(source: string, hexColors: string[]): string {
   return `${lines.join("\n")}\n`;
 }
 
-async function openscad(dir: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; timedOut: boolean; log: string }> {
+/** Runs OpenSCAD on a design folder, with no sight of anything outside it but the system. */
+export async function openscad(dir: string, args: string[], signal?: AbortSignal): Promise<{ ok: boolean; timedOut: boolean; log: string }> {
   const result = await runExec({
     file: "/usr/bin/openscad",
     args,
     cwd: dir,
     timeoutMs: RENDER_TIMEOUT_MS,
     env: { PATH: "/usr/bin:/bin", HOME: dir, LANG: "C.UTF-8" },
-    sandbox: { workspaceDir: dir },
+    sandbox: { workspaceDir: dir, systemOnly: true },
     signal,
   });
   return { ok: result.exitCode === 0, timedOut: result.timedOut, log: `${result.stdout}\n${result.stderr}` };
@@ -103,12 +132,12 @@ export async function buildDesign(dir: string, source: string, hexColors: string
 
   // Nothing may be drawn outside the color modules, or every color would contain it.
   const loose = await exportPart("none", "check.stl");
-  if (loose.timedOut) return failed(["The design took too long to calculate. Use fewer and simpler shapes, and $fn of 64 or less."]);
+  if (loose.timedOut) return failed(["The design took too long to calculate. Use fewer and simpler shapes, and $fn of 96 or less."]);
   if (/ERROR/.test(loose.log)) return failed([`OpenSCAD reported: ${firstErrors(loose.log)}`]);
   if (loose.ok && existsSync(join(dir, "check.stl"))) return failed(["Shapes are drawn outside the color modules. Only define modules and variables; do not call them."]);
 
   const solid = await exportPart("solid", "check.stl");
-  if (solid.timedOut) return failed(["The design took too long to calculate. Use fewer and simpler shapes, and $fn of 64 or less."]);
+  if (solid.timedOut) return failed(["The design took too long to calculate. Use fewer and simpler shapes, and $fn of 96 or less."]);
   if (!solid.ok) return failed([`OpenSCAD reported: ${firstErrors(solid.log) || "the design is empty."}`]);
   const bounds = stlBounds(readFileSync(join(dir, "check.stl"), "utf8"));
   rmSync(join(dir, "check.stl"), { force: true });
@@ -137,9 +166,12 @@ export async function buildDesign(dir: string, source: string, hexColors: string
 /** Draws preview.png from the exported parts. A missing preview does not spoil a printable design, so this only reports success. */
 export function savePreview(dir: string, files: string[], hexColors: string[]): boolean {
   try {
-    const png = drawPreview(files.map((file, i) => ({ stl: readFileSync(join(dir, file), "utf8"), hex: hexColors[i] })));
-    if (!png) return false;
+    const parts = files.map((file, i) => ({ stl: readFileSync(join(dir, file), "utf8"), hex: hexColors[i] }));
+    const png = drawPreview(parts);
+    const top = drawPreview(parts, true);
+    if (!png || !top) return false;
     writeFileSync(join(dir, "preview.png"), png);
+    writeFileSync(join(dir, "top.png"), top);
     return true;
   } catch {
     return false;

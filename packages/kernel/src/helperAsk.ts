@@ -3,7 +3,7 @@
 
 export const NO_OTHER_WAY = "Do not install, search for or run a helper or any other coding agent, and do not look for another way to reach one. Do the job yourself, and say that no helper was used.";
 
-const NAMES = "claude(?: code| cli)?|antigravity|agy|open ?code|codex|qwen code|hermes(?: agent)?|gemini cli";
+const NAMES = "claude(?: code| cli)?|antigravity|agy|open ?code|codex|(?:github )?copilot cli|qwen code|hermes(?: agent)?|gemini cli";
 /** A request to use one, such as "Use Claude Code to ...". A question about one is not. */
 const ASKED = new RegExp(String.raw`\b(?:use|using|ask|have|get|let|with|via|through|to|tell)\s+(?:the\s+)?(${NAMES})\b`, "i");
 

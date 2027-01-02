@@ -37,6 +37,8 @@ export async function routeMail(service: FaradayService, method: string, action:
   if (method === "POST" && action === "disconnect") return disconnect(service);
   if (method !== "POST" || action !== "connect") return null;
   const input: ConnectInput = { address: text(body.address), password: text(body.password), server: text(body.server), calendar: text(body.calendar) };
+  // Checked before any server is contacted: a browser can fill this box with something that is not an address.
+  if (input.address && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.address.trim())) return { status: 400, body: { error: "That is not a mail address. Nothing was sent anywhere." } };
   try {
     await service.mail.connect(input);
   } catch (error) {

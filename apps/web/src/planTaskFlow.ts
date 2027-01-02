@@ -1,10 +1,16 @@
 // Pure flow helper for creating a plan from chat. No React, so tests can import it.
-import type { RoutedPlan } from "@faraday/protocol";
+import { needsSplit, type RoutedPlan, type RouteName, type RunMode } from "@faraday/protocol";
 import { plansOffNote } from "./planCardModel.ts";
 
 export type PlanTaskResult =
   | { ok: true; plan: RoutedPlan }
   | { ok: false; error: string; plansOff: boolean };
+
+/** True when a typed message asks for two or more results and is split into a plan. A picked model, attached files or
+ *  "This computer only" keep the message as it is. */
+export function shouldSplit(typed: { plansEnabled: boolean; mode: RunMode; route: RouteName; attachments: number; picked: boolean; text: string }): boolean {
+  return typed.plansEnabled && typed.mode === "build" && typed.route !== "private" && typed.attachments === 0 && !typed.picked && needsSplit(typed.text);
+}
 
 /** Map a failed plan request to plain English, handling plans being off (404 "plans are off"). */
 export function plainPlanError(error: unknown): { message: string; plansOff: boolean } {

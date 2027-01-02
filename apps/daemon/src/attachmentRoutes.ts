@@ -1,9 +1,11 @@
 // Uploading a file for a chat, and the checks made before a message that carries one is accepted.
 
 import type { IncomingMessage } from "node:http";
-import type { RouteName, RunRequest, SessionRecord } from "@faraday/protocol";
+import type { PickedTarget, RouteName, RunRequest, SessionRecord } from "@faraday/protocol";
 import type { FaradayService } from "../../../packages/kernel/src/index.ts";
+import { findPictureReader } from "../../../packages/kernel/src/fleet/pictureReader.ts";
 import { noModelMessage } from "../../../packages/kernel/src/models.ts";
+import { TargetUnavailableError } from "../../../packages/kernel/src/chatTarget.ts";
 import { isLocalModel } from "../../../packages/kernel/src/reach.ts";
 import { AttachmentError, MAX_UPLOAD_BYTES, attachmentsFor, saveAttachment } from "../../../packages/kernel/src/attachments.ts";
 
@@ -37,23 +39,28 @@ async function localModel(service: FaradayService, route: RouteName | undefined,
 export async function whoAnswers(service: FaradayService, route: RouteName | undefined, workspaceId: string) {
   const { resolved, online } = await localModel(service, route, service.store.getWorkspace(workspaceId)?.private === true);
   const adapter = resolved.adapter;
-  return { model: adapter.model, seesImages: (await adapter.seesImages?.()) === true, instead: online };
+  const seesImages = (await adapter.seesImages?.()) === true;
+  // Who would describe a picture first, when the model that answers cannot see it.
+  const reader = seesImages ? null : await findPictureReader(service.config.config.models);
+  return { model: adapter.model, seesImages, instead: online, ...(reader ? { reader: reader.model } : {}) };
 }
 
 /** Why a message with files is not accepted, or null when it is. Asked before anything is stored. */
-export async function refuseAttachments(service: FaradayService, session: SessionRecord, request: RunRequest): Promise<{ status: number; message: string } | null> {
+export async function refuseAttachments(service: FaradayService, session: SessionRecord, request: RunRequest, picked?: PickedTarget): Promise<{ status: number; message: string } | null> {
   try {
     const files = attachmentsFor(service.dataDir, request.attachments ?? [], session.id);
-    const { resolved } = await localModel(service, request.route, service.store.getWorkspace(session.workspaceId)?.private === true);
+    const { resolved } = picked ? { resolved: await service.gateway.resolveTarget(picked, true) } : await localModel(service, request.route, service.store.getWorkspace(session.workspaceId)?.private === true);
     const adapter = resolved.adapter;
     if (service.gateway.isUnaskedDemo(resolved, request.allowDemo)) return { status: 409, message: noModelMessage(service.config.config.models, service.runDefaults({ route: request.route }).route === "private" || service.store.getWorkspace(session.workspaceId)?.private === true) };
     if (!isLocalModel(adapter)) return { status: 409, message: "Attached files only go to a model on this computer, and none is ready. Start Ollama, or remove the files." };
-    if (files.some((file) => file.kind === "image") && (await adapter.seesImages?.()) !== true) {
+    if (files.some((file) => file.kind === "image") && (await adapter.seesImages?.()) !== true && !(await findPictureReader(service.config.config.models))) {
       return { status: 409, message: `${adapter.model} can't see pictures, so this was not sent. Choose a model that can (for example a Gemma or a vision model), or remove the picture.` };
     }
     return null;
   } catch (error) {
     if (error instanceof AttachmentError) return { status: error.status, message: error.message };
+    // Files stay on this computer, so a pick that runs online or is not ready cannot take them.
+    if (error instanceof TargetUnavailableError) return { status: 409, message: `Attached files only go to a model on this computer. ${error.message}` };
     throw error;
   }
 }

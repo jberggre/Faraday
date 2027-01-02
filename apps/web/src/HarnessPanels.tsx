@@ -38,15 +38,17 @@ export function RunnersPanel({
   refresh,
   notify,
   openSession,
+  initialObjective,
 }: {
   state: BootstrapState;
   refresh: () => Promise<void>;
   notify: NotifyFn;
   openSession: (id: string) => void;
+  initialObjective?: string;
 }) {
   const [kind, setKind] = useState<"mission" | "loop">("mission");
   const [title, setTitle] = useState("");
-  const [objective, setObjective] = useState("");
+  const [objective, setObjective] = useState(initialObjective ?? "");
   const [workspaceId, setWorkspaceId] = useState(state.workspaces[0]?.id ?? "");
   const [mode, setMode] = useState<RunMode>(state.config.harness.defaultMode);
   const [access, setAccess] = useState<AccessMode>(state.config.harness.defaultAccess);
@@ -61,7 +63,6 @@ export function RunnersPanel({
   const [scheduleKind, setScheduleKind] = useState<"none" | "every" | "hourly" | "daily">("none");
   const [scheduleMinutes, setScheduleMinutes] = useState("60");
   const [scheduleTime, setScheduleTime] = useState("09:00");
-  const [steer, setSteer] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
 
   useEffect(() => {
@@ -113,26 +114,9 @@ export function RunnersPanel({
     }
   };
 
-  const action = async (runner: RunnerRecord, verb: "start" | "pause" | "resume" | "stop" | "delete" | "steer") => {
-    if (verb === "delete" && !window.confirm("Delete this runner? It cannot be brought back.")) return;
-    setBusy(`${runner.id}:${verb}`);
-    try {
-      if (verb === "delete") await apiDelete(`/runners/${runner.id}`);
-      else if (verb === "steer") await apiPost(`/runners/${runner.id}/steer`, { note: steer[runner.id] ?? "" });
-      else await apiPost(`/runners/${runner.id}/${verb}`);
-      if (verb === "steer") setSteer((prev) => ({ ...prev, [runner.id]: "" }));
-      await refresh();
-      notify(`${runner.kind === "loop" ? "Loop" : "Mission"} ${verb === "delete" ? "deleted" : verb + " requested"}.`, "ok");
-    } catch (error) {
-      notify(errText(error), "error");
-    } finally {
-      setBusy(null);
-    }
-  };
-
   return (
     <Card
-      title="Missions and loops"
+      title="New mission or loop"
       subtitle="Missions and loops that run on their own within set limits. Each turn uses the normal approvals, checkpoints and records. The STOP button and the privacy checks still apply."
     >
       <div className="fa-form-grid">
@@ -240,57 +224,6 @@ export function RunnersPanel({
         </Button>
       </div>
 
-      <div className="fa-stack-sm" style={{ marginTop: 14 }}>
-        {state.runners.length === 0 && <EmptyState icon="automate" title="No missions or loops yet" text="Create a bounded mission or a repeatable loop. You can pause, resume, steer or stop it at any time." />}
-        {state.runners.map((runner) => (
-          <article className="fa-runner-card" key={runner.id}>
-            <div className="fa-runner-head">
-              <Badge tone={runner.kind === "loop" ? "info" : "gold"}>{runner.kind}</Badge>
-              <strong>{runner.title}</strong>
-              <Badge tone={statusTone(runner.status)}>{statusLabel(runner.status)}</Badge>
-            </div>
-            <p className="fa-muted">{runner.objective}</p>
-            <div className="fa-chip-row">
-              <Badge tone="neutral">turns {runner.turns}/{runner.maxTurns}</Badge>
-              <Badge tone="neutral">iterations {runner.iterations}/{runner.maxIterations}</Badge>
-              <Badge tone="neutral">{runner.mode} · {runner.access}</Badge>
-              {runner.schedule && <Badge tone="info">schedule {runner.schedule.kind}</Badge>}
-              {runner.budgetTokens && <Badge tone="neutral">≤ {runner.budgetTokens} tokens</Badge>}
-              {runner.budgetUsd && <Badge tone="neutral">≤ ${runner.budgetUsd}</Badge>}
-              {runner.stopReason && <Badge tone="neutral">{runner.stopReason}</Badge>}
-            </div>
-            {runner.progress.length > 0 && (
-              <p className="fa-small-note">Last progress: {runner.progress[runner.progress.length - 1].split("\n")[0].slice(0, 220)}</p>
-            )}
-            <div className="fa-chip-row">
-              {runner.status !== "running" && runner.status !== "done" && runner.status !== "failed" && runner.status !== "stopped" && (
-                <Button variant="primary" size="sm" disabled={busy !== null} onClick={() => void action(runner, runner.status === "paused" ? "resume" : "start")}>
-                  {runner.status === "paused" ? "Resume" : "Start"}
-                </Button>
-              )}
-              {runner.status === "running" && (
-                <Button variant="subtle" size="sm" disabled={busy !== null} onClick={() => void action(runner, "pause")}>Pause</Button>
-              )}
-              {runner.status !== "stopped" && runner.status !== "done" && runner.status !== "failed" && (
-                <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => void action(runner, "stop")}>Stop</Button>
-              )}
-              {runner.sessionId && (
-                <Button variant="ghost" size="sm" onClick={() => openSession(runner.sessionId as string)}>Open session</Button>
-              )}
-              <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => void action(runner, "delete")}>Delete</Button>
-            </div>
-            <div className="fa-form-actions">
-              <input
-                value={steer[runner.id] ?? ""}
-                onChange={(e) => setSteer((prev) => ({ ...prev, [runner.id]: e.target.value }))}
-                placeholder="Steer this runner…"
-                aria-label={`Steer ${runner.title}`}
-              />
-              <Button variant="subtle" size="sm" disabled={busy !== null || !(steer[runner.id] ?? "").trim()} onClick={() => void action(runner, "steer")}>Steer</Button>
-            </div>
-          </article>
-        ))}
-      </div>
     </Card>
   );
 }
@@ -758,9 +691,30 @@ export function SkillsSettingsPanel({
                         <label className="fa-check-line"><input type="checkbox" checked={draft.autoLoad} onChange={(e) => setEditing((prev) => ({ ...prev, [skill.id]: { ...draft, autoLoad: e.target.checked } }))} /> Auto-load</label>
                       </div>
                       <div className="fa-form-grid">
-                        <label className="fa-field"><span>Modes (comma list)</span><input value={draft.modes} onChange={(e) => setEditing((prev) => ({ ...prev, [skill.id]: { ...draft, modes: e.target.value } }))} placeholder="build,review" /></label>
-                        <label className="fa-field"><span>Agents (comma list)</span><input value={draft.agents} onChange={(e) => setEditing((prev) => ({ ...prev, [skill.id]: { ...draft, agents: e.target.value } }))} placeholder="builder" /></label>
-                        <label className="fa-field"><span>Workspaces (comma list)</span><input value={draft.workspaces} onChange={(e) => setEditing((prev) => ({ ...prev, [skill.id]: { ...draft, workspaces: e.target.value } }))} placeholder="workspace id" /></label>
+                        {([
+                          ["modes", "Only in these modes", RUN_MODES.map((mode) => ({ id: mode as string, label: mode as string }))],
+                          ["agents", "Only for these roles", state.agents.map((agent) => ({ id: agent.id, label: agent.name }))],
+                          ["workspaces", "Only in these workspaces", state.workspaces.map((ws) => ({ id: ws.id, label: ws.name }))],
+                        ] as const).map(([key, title, options]) => {
+                          const picked = draft[key].split(",").map((v) => v.trim()).filter(Boolean);
+                          // A saved name that is no longer on the list stays visible, so it can be cleared.
+                          const all = [...options, ...picked.filter((id) => !options.some((o) => o.id === id)).map((id) => ({ id, label: id }))];
+                          return (
+                            <fieldset key={key} className="fa-field">
+                              <legend>{title} (none ticked: all)</legend>
+                              {all.map((option) => (
+                                <label key={option.id} className="fa-check-line">
+                                  <input
+                                    type="checkbox"
+                                    checked={picked.includes(option.id)}
+                                    onChange={(e) => setEditing((prev) => ({ ...prev, [skill.id]: { ...draft, [key]: (e.target.checked ? [...picked, option.id] : picked.filter((id) => id !== option.id)).join(",") } }))}
+                                  />{" "}
+                                  {option.label}
+                                </label>
+                              ))}
+                            </fieldset>
+                          );
+                        })}
                       </div>
                       <div className="fa-form-actions">
                         <Button variant="primary" size="sm" disabled={busy !== null} onClick={() => void saveEdit(skill)}>Save changes</Button>

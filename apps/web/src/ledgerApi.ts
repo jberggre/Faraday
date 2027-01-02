@@ -18,6 +18,7 @@ export interface LedgerPool {
   windows: LedgerWindow[];
   lastEventAt: string | null;
   link: { state: "ready" | "unchecked" | "off"; label: string; connect: "provider" | "marketplace" | null; hint?: string };
+  providers: string[];
 }
 
 export interface FitUpdate {

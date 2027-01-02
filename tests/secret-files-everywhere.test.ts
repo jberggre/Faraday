@@ -143,8 +143,8 @@ async function each(tool: string, args: Record<string, unknown>): Promise<void> 
 
 /** Tools that read no file of the project themselves. */
 const READS_NOTHING = [
-  "make_picture", "web_fetch", "web_search", "web_open", "web_click", "web_type", "web_read", "web_hand_over", "browser_check", "harness_monitor",
-  "chat_search" /* what was said in chats, never a file */, "memory_search", "memory_add", "remind", "schedule_task", "watch" /* lists a folder, names only */, "mail_draft", "mail_list", "mail_read", "calendar_events", "mail_reply" /* the mailbox and calendar, never a file */, "subagent" /* uses these same tools */, "update_plan", "ask_owner",
+  "make_picture", "make_3d_model" /* writes a folder under 3d-models, reads only its own concept picture there */, "web_fetch", "web_search", "web_open", "web_click", "web_type", "web_read", "web_hand_over", "browser_check", "harness_monitor",
+  "chat_search" /* what was said in chats, never a file */, "memory_search", "memory_add", "remind", "schedule_task", "watch" /* lists a folder, names only */, "mission" /* offers a job on a card */, "mail_draft", "mail_list", "mail_read", "calendar_events", "mail_reply" /* the mailbox and calendar, never a file */, "subagent" /* uses these same tools */, "update_plan", "ask_owner",
 ];
 
 test("every tool is classified", () => {

@@ -28,11 +28,11 @@ export const FREE_PROVIDERS: FreeProvider[] = [
   {
     // baseUrl: https://openrouter.ai/docs/quickstart (OpenAI SDK example).
     // signup points at the quickstart page; no sign-in page URL was confirmed.
-    // No free model id was confirmed on that page, so defaultModel is empty.
+    // openrouter/free: OpenRouter's router over its free models (openrouter.ai/docs/guides/routing/routers/free-models-router, 2027-01-01).
     id: "openrouter",
     label: "OpenRouter",
     baseUrl: "https://openrouter.ai/api/v1",
-    defaultModel: "",
+    defaultModel: "openrouter/free",
     kind: "openai",
     apiKeyEnv: "OPENROUTER_API_KEY",
     signup: "https://openrouter.ai/docs/quickstart",

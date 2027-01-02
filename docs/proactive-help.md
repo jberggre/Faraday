@@ -8,7 +8,7 @@ Faraday looks around a few times a day, finds ways to help, and shows finished d
 | Finding, checking and scoring ideas | `packages/kernel/src/suggestions/ideas.ts` |
 | Work offered by fixed rules (reminders, tidying, lists, messages) | `packages/kernel/src/suggestions/ready.ts`, `tidy.ts`, `dates.ts` |
 | Writing and checking messages | `packages/kernel/src/suggestions/message.ts` |
-| Making drafts, showing them, Use it | `packages/kernel/src/suggestions/drafts.ts` |
+| Making drafts, showing them, saving them | `packages/kernel/src/suggestions/drafts.ts` |
 | The owner's files | `packages/kernel/src/suggestions/documents.ts`, with the shared rules in `packages/kernel/src/reach.ts` |
 | 3D designs | `packages/kernel/src/suggestions/designPack.ts`, `shapes.ts`, `scadCheck.ts`, `previewPng.ts` |
 | Timer, limits, answers | `apps/daemon/src/suggestionRoutes.ts` |
@@ -18,7 +18,7 @@ Faraday looks around a few times a day, finds ways to help, and shows finished d
 
 Code decides when each of these is worth offering. A draft that fails its check is not shown.
 
-| Kind | Who writes it | Checked in code | Use it |
+| Kind | Who writes it | Checked in code | When accepted |
 | --- | --- | --- | --- |
 | Reminder for a date in a file or a saved fact | Code | A real calendar day, not guessed from forms like 3/4; no reminder already set | Sets the reminder; Undo removes it |
 | Tidy Downloads | Code | Exact copies by content; a file changed since the preview stays; nothing is deleted or overwritten | Moves the listed files into one folder; Undo moves them back |
@@ -35,14 +35,16 @@ Rules kept in code, not left to the model:
 
 - Every idea must cite facts that were really collected. A guess is dropped.
 - Local model only: `gemma4:12b`, whatever Faraday's main model is, for scans, drafts and code drafts. If it is not installed, the main local model. Scans and unasked drafts never use the internet.
-- Reminder, tidy and list drafts are made at once, because code writes them and nothing changes before Use it. A model drafts unasked only once the owner turns it on for a kind of work (written files, code, 3D designs, follow-up messages) on the Today card. All start off.
+- Reminder, tidy and list drafts are made at once, because code writes them and nothing changes before you accept it. A model drafts unasked only once the owner turns it on for a kind of work (written files, code, 3D designs, follow-up messages) on the Today card. All start off.
 - An idea that rests on a request is dropped when later work in that project already did it. A plain rule comes first: the title shares its number and more than half of its main words with that work. Then the model is asked.
 - An idea is dropped when the judging pass says the owner would not understand it from the title, why and offer.
 - A written draft with a hidden value, or a program that is not on this computer, is sent back once and then thrown away.
 - A 3D design must fit the usual size of its kind. A model that can see describes the picture without being told what it is, and a design that does not match its listing is left out.
 - Unasked work: three new ideas a day, five waiting, two drafts a day where drafts are on, 7:00 to 22:00, only when no run is active and the graphics card is quiet. The STOP switch ends it.
 - Drafts live in `<dataDir>/drafts`. Code is changed in `<dataDir>/draft-work`, in a private unattended run that has every approval refused, and the result is rebuilt in a clean clone.
-- Use it adds a git branch, copies files to `~/Faraday Drafts`, sets a reminder or moves listed files within Downloads (both can be undone). It never installs, publishes, prints, sends, merges or runs anything.
+- Accepting a draft adds a git branch, copies files to `~/Faraday Drafts`, sets a reminder or moves listed files within Downloads. It never installs, publishes, prints, sends, merges or runs anything.
+- A card that asks a question starts an ordinary job from the answer (`apps/daemon/src/suggestionAnswers.ts`), on this computer only when the card came from the owner's files. Undo brings any used or dismissed card back.
+- The file scan leaves out folders holding `.faraday-test-copy` and `~/faraday-*-test`.
 
 To add a source, write one function that returns short facts with stable keys, and list it in `SOURCES`. Mail, calendar and photos are not read. Do not add them without the owner turning them on.
 

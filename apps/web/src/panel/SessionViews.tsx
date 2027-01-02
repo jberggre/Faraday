@@ -1,13 +1,10 @@
-import type { SessionDetail } from "../types.ts";
+import type { NotifyFn, SessionDetail } from "../types.ts";
+import { SessionPlanCard } from "../PlanCard.tsx";
 import type { Artifact, BootstrapState } from "@faraday/protocol";
 import { Badge, EmptyState, fmtTime, statusLabel, statusTone } from "../ui.tsx";
 
 // Per-session views shared by the session Inspector (WorkPage) and the right utility panel.
 // The panel shows them when the Inspector column is hidden, so they stay reachable at every width.
-
-function str(data: Record<string, unknown>, key: string): string {
-  return typeof data[key] === "string" ? String(data[key]) : "";
-}
 
 export function ArtifactBody({ artifact }: { artifact: Artifact }) {
   return (
@@ -41,13 +38,15 @@ export function ChecksView({ detail }: { detail: SessionDetail }) {
   );
 }
 
-export function PlanView({ detail }: { detail: SessionDetail }) {
+export function PlanView({ detail, notify }: { detail: SessionDetail; notify: NotifyFn }) {
   const plans = detail.artifacts.filter((a) => a.kind === "plan");
   const latestPlan = [...detail.events].reverse().find((e) => e.type === "plan.updated");
   const planItems = Array.isArray(latestPlan?.data.items) ? (latestPlan?.data.items as string[]) : [];
-  if (planItems.length === 0 && plans.length === 0) return <EmptyState icon="work" title="No plan yet" text="Plan mode writes a plan without editing files." />;
+  const planId = (detail as SessionDetail & { planId?: string }).planId;
+  if (!planId && planItems.length === 0 && plans.length === 0) return <EmptyState icon="work" title="No plan yet" text="Plan mode writes a plan without editing files." />;
   return (
     <>
+      <SessionPlanCard sessionId={detail.session.id} planId={planId} notify={notify} />
       {planItems.length > 0 && (
         <div className="fa-plan-artifact">
           <span className="fa-eyebrow">Live checklist</span>
@@ -88,25 +87,6 @@ export function ApprovalHistory({ detail, state }: { detail: SessionDetail; stat
           <Badge tone={statusTone(a.status)}>{statusLabel(a.status)}</Badge>
         </div>
       ))}
-    </div>
-  );
-}
-
-export function RouteBlock({ detail }: { detail: SessionDetail }) {
-  const routeNote = [...detail.events].reverse().find((e) => e.type === "note" && e.data.kind === "route");
-  return (
-    <div className="fa-context-block">
-      <span className="fa-eyebrow">Route</span>
-      {routeNote ? (
-        <div className="fa-kv-list">
-          <div><span className="fa-kv-label">Chosen</span><span>{str(routeNote.data, "model")}</span></div>
-          <div><span className="fa-kv-label">Kind</span><Badge tone={routeNote.data.private ? "info" : "neutral"}>{str(routeNote.data, "modelKind")}</Badge></div>
-          <div><span className="fa-kv-label">Route</span><span>{str(routeNote.data, "route")}</span></div>
-          <div><span className="fa-kv-label">Why</span><span>{str(routeNote.data, "reason")}</span></div>
-        </div>
-      ) : (
-        <p className="fa-muted">No run yet.</p>
-      )}
     </div>
   );
 }

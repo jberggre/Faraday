@@ -88,12 +88,13 @@ test("an added provider keeps its secret id and private flag after reload", () =
   }
 });
 
-test("openrouter needs a model because no free default is confirmed", () => {
+test("openrouter starts on its free models router, so no model has to be typed", () => {
   const { dir, config } = tempConfig();
   try {
     const entry = FREE_PROVIDERS.find((p) => p.id === "openrouter");
     assert.ok(entry);
-    assert.throws(() => addProvider(config, entry, {}), /model/i);
+    addProvider(config, entry, {});
+    assert.equal(config.config.models.providers.find((p) => p.id === "openrouter")?.model, "openrouter/free");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

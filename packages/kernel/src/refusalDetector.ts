@@ -19,7 +19,11 @@ export type ClassifyInput = {
 const SHORT_REPLY_CHARS = 600;
 const RESET_WINDOW_CHARS = 40;
 
+/** Antigravity's 429 for a model pool with nothing left: "AI credits balance is too low", worded with or without a status. */
+export const CREDITS_EMPTY = /\bcredits? balance (?:is )?too low\b|\b429\b[^\n]{0,120}\bai credits\b/i;
+
 const LIMIT_PATTERNS: RegExp[] = [
+  new RegExp(CREDITS_EMPTY.source),
   /\bhttp\s*(?:status\s*)?:?\s*429\b/,
   /\b(?:status|error)\s*(?:code\s*)?:?\s*429\b/,
   /\b429\s+too many\b/,
@@ -33,6 +37,15 @@ const LIMIT_PATTERNS: RegExp[] = [
   /\bresource[\s_]exhausted\b/,
   /\btry again (?:in|after)\s/,
   /\bretry (?:after|in)\s+\d/,
+];
+
+// Agent-app wording that ordinary replies also quote, so it counts only when the run itself failed.
+const FAILED_RUN_LIMIT_PATTERNS: RegExp[] = [
+  /\bhit your (?:[\w-]+ ){0,3}limit\b/,
+  /\bout of (?:[\w-]+ ){0,3}credits\b/,
+  /\bexceeded your (?:[\w-]+ ){0,3}allowance\b/,
+  /usagelimiterror/,
+  /\bmonthly limit\b/,
 ];
 
 const REFUSAL_PATTERNS: RegExp[] = [
@@ -111,7 +124,9 @@ export function classifyReply(input: ClassifyInput): ReplyVerdict {
 
   // A rate limit only counts when the helper did no work and the reply is short, or the run itself failed.
   // Otherwise a review or long answer that mentions "rate limit" or "quota" in a successful run would read as a limit.
-  if (((quiet && trimmed.length < SHORT_REPLY_CHARS) || failed) && LIMIT_PATTERNS.some((pattern) => pattern.test(lower))) {
+  const limitWording = (((quiet && trimmed.length < SHORT_REPLY_CHARS) || failed) && LIMIT_PATTERNS.some((pattern) => pattern.test(lower)))
+    || (failed && FAILED_RUN_LIMIT_PATTERNS.some((pattern) => pattern.test(lower)));
+  if (limitWording) {
     return {
       kind: "limit",
       reason: "The helper reports a usage or rate limit.",

@@ -1,6 +1,8 @@
 // Design packs: the print checks catch what would fail on the printer, the model gets the reasons back,
 // and a finished pack holds separate parts per color. OpenSCAD cases are skipped where it is not installed.
 import test from "node:test";
+import { inflateSync } from "node:zlib";
+import { drawPreview } from "../packages/kernel/src/suggestions/previewPng.ts";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -116,7 +118,7 @@ test("every example made from the ready-made shapes prints, in a sensible size, 
   await Promise.all(EXAMPLES.map(async (example) => {
     const tmp = tempDir();
     try {
-      const check = await buildDesign(tmp.dir, example.source, HEX.slice(0, example.colors));
+      const check = await buildDesign(tmp.dir, example.source, [...HEX, "#2E7D32"].slice(0, example.colors));
       assert.deepEqual(check.problems, [], example.name);
       assert.deepEqual(kindProblems(example.kind, check.size as [number, number, number]), [], example.name);
     } finally {
@@ -172,4 +174,13 @@ test("the picture is compared with the listing: a mismatch goes back to the mode
   // Without a model that can see, the design is kept and says so.
   const blind = await run([], async () => { throw new Error("not installed"); });
   assert.match(blind.listing, /Nobody has compared the picture/);
+});
+
+test("the checker's top view looks down on a flat plate, not at its edge", () => {
+  const tri = (a: number[], b: number[], c: number[]) => [a, b, c].map((p) => `vertex ${p.join(" ")}`).join("\n");
+  const stl = [tri([0, 0, 3], [90, 0, 3], [90, 90, 3]), tri([0, 0, 3], [90, 90, 3], [0, 90, 3])].join("\n");
+  const png = drawPreview([{ stl, hex: "#000000" }], true)!;
+  const rows = inflateSync(png.subarray(41, png.length - 16));
+  assert.equal(rows[375 * (1000 * 3 + 1) + 1 + 500 * 3 + 0] < 128, true, "middle of the picture is the plate");
+  assert.equal(rows[100 * (1000 * 3 + 1) + 1 + 500 * 3] < 128, true, "the plate fills most of the height");
 });

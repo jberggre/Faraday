@@ -12,7 +12,7 @@ const TOKEN = "plan-route-token";
 const TWO_STEPS = JSON.stringify({
   steps: [
     { id: "s1", title: "Summarize this", kind: "research", dependsOn: [] },
-    { id: "s2", title: "Build a function", kind: "build", dependsOn: ["s1"] },
+    { id: "s2", title: "Build the sign-in function", kind: "build", dependsOn: ["s1"] },
   ],
 });
 
@@ -77,6 +77,7 @@ const ROUTES: Array<[string, string]> = [
   ["GET", "/api/plans/plan_x"],
   ["POST", "/api/plans/plan_x/approve"],
   ["POST", "/api/plans/plan_x/steps/s1"],
+  ["GET", "/api/plans/plan_x/choices/s1"],
   ["DELETE", "/api/plans/plan_x/steps/s1"],
   ["POST", "/api/plans/plan_x/reject"],
   ["POST", "/api/plans/plan_x/cancel"],
@@ -122,6 +123,17 @@ test("create, edit, remove, approve and reject over HTTP", async (t) => {
   assert.equal(plan.state, "proposed");
   assert.deepEqual(plan.steps.map((s: Json) => s.id), ["s1", "s2", "s2-verify"]);
   assert.equal(ran.length, 0, "nothing runs before approval");
+
+  const listed = await call("GET", `/api/plans/${plan.id}/choices/s1`);
+  const choices: Json[] = listed.json.choices;
+  assert.equal(choices[0]!.id, "local");
+  const agy = choices.find((c) => c.id === "agy")!;
+  assert.ok(agy.models.some((m: Json) => m.id === "*"), "an agent's own default is offered");
+  assert.ok(!agy.models.some((m: Json) => m.id === "opus"), "only its own models");
+  assert.equal((await call("POST", `/api/plans/${plan.id}/steps/s1`, { provider: "agy", model: "opus" })).status, 400, "another provider's model");
+  assert.equal((await call("POST", `/api/plans/${plan.id}/steps/s1`, { provider: "local", model: "opus" })).status, 400);
+  const moved = await call("POST", `/api/plans/${plan.id}/steps/s1`, { provider: "agy" });
+  assert.equal(moved.json.plan.steps[0].model, "*", "no model named: one of the provider's own");
 
   const edited = await call("POST", `/api/plans/${plan.id}/steps/s1`, { provider: "local" });
   assert.equal(edited.status, 200);

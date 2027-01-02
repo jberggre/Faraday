@@ -2,6 +2,7 @@
 // gets a verdict here before any handler runs.
 
 import { KEEPS_AFTER_CHAT } from "./remember.ts";
+import { runsAlone } from "./handsOff.ts";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -20,6 +21,8 @@ export interface PolicyContext {
   grants: Grant[];
   /** What the rules for places outside the project say about this call, when they have a say (reachRun.ts). */
   outside?: PolicyVerdict | null;
+  /** Set in a hands-off project that may run alone now (handsOffRun.ts). */
+  alone?: { providers: string[] };
 }
 
 const PROTECTED_WRITE_PATTERNS = [
@@ -89,7 +92,17 @@ export function makeOwnerAct(kind: Action["kind"], tool: string, summary: string
   return OWNER_ACT_KINDS.includes(kind) || tool === "outbox_send";
 }
 
+/** What the command line's --yes may answer: never more than Full access allows without asking. */
+export function yesCovers(action: { kind: string; ownerAct: boolean; args?: Record<string, unknown> }, verdict: { code: string }): boolean {
+  if (action.ownerAct) return false;
+  // A program with network access is left out: a retry after a network failure is asked even with Full access.
+  if (verdict.code === "approval_required") return action.args?.network !== true;
+  return verdict.code === "network_ask" && action.kind === "network";
+}
+
 function hasMatchingGrant(action: Action, ctx: PolicyContext): boolean {
+  // A yes given to a command says nothing about letting it onto the internet, which is asked each time.
+  if (action.kind === "execute" && action.args?.network === true) return false;
   const now = Math.floor(Date.now() / 1000);
   return ctx.grants.some((grant) => {
     if (grant.tool !== action.tool || grant.kind !== action.kind) return false;
@@ -202,9 +215,18 @@ export function evaluateAction(action: Action, ctx: PolicyContext): PolicyVerdic
     return { verdict: "ask", code: "startup_file", reason: "This file runs by itself when you sign in or open a terminal, so what is written there runs outside the sandbox." };
   }
 
-  // 4d. Handing work to an outside helper sends project content online and uses the owner's plan: a yes every time.
+  // 4d. Handing work to an outside helper sends project content online and uses the owner's plan: a yes every time,
+  // except in a hands-off project, to a provider the owner allowed, with the helper shut in.
   if (action.tool === "delegate") {
+    if (ctx.alone?.providers.includes(String(action.args?.helperId ?? "")) && ctx.sandboxProven) {
+      return { verdict: "allow", code: "hands_off_handoff", reason: "This project is hands-off and you allowed this provider." };
+    }
     return { verdict: "ask", code: "each_handoff", reason: "This goes online and uses your plan's limits, so it is asked every time." };
+  }
+
+  // 4e. A hands-off project: edits that can be undone, and commands shut in without internet.
+  if (ctx.alone && runsAlone(action, ctx.workspace.path, ctx.sandboxProven)) {
+    return { verdict: "allow", code: "hands_off", reason: "This project is hands-off." };
   }
 
   // 5. Mode and grants.

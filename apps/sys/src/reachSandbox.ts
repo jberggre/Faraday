@@ -9,6 +9,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { HOME_PROGRAMS, hiddenInside, readVerdict, within } from "../../../packages/kernel/src/reach.ts";
+import { isProtectedRead } from "../../../packages/kernel/src/policy.ts";
 import { denyMaskArgs, dataDirs } from "./denyMask.ts";
 
 export interface CommandReach {
@@ -18,6 +19,10 @@ export interface CommandReach {
   /** Folders that must not be seen, such as private projects while an online model is in use. */
   hidden: string[];
   photos?: boolean;
+  /** Set for a command that runs alone: what it may not change. Git data is then read-only too. */
+  lock?: string[];
+  /** The job's scratch folder: writable, and what TMPDIR points to. */
+  scratch?: string;
 }
 
 export const NO_REACH: CommandReach = { view: "project", folders: [], hidden: [] };
@@ -174,6 +179,59 @@ export interface PrefixOptions {
   home?: string;
 }
 
+/** A project with more entries than this has the rest hidden, never shown unchecked. */
+const MAX_PROJECT_ENTRIES = 200_000;
+/** bwrap takes a limited number of arguments. */
+const MAX_CLOSED = 2000;
+/** Stand-ins that hold no secret, though their names look like the files that do. */
+const TEMPLATE_FILE = /\.(example|sample|template|dist)$/i;
+
+/** Files git already tracks. Their text is in the history, and hiding them would break status, add and checkout.
+ *  Listing reads the index only; fsmonitor is off because it would start a program the project names. */
+function trackedFiles(root: string): Set<string> {
+  try {
+    const out = execFileSync("git", ["-C", root, "-c", "core.fsmonitor=false", "ls-files", "-z"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, maxBuffer: 64 * 1024 * 1024 });
+    return new Set(out.split("\0").filter(Boolean).map((path) => join(root, path)));
+  } catch {
+    return new Set();
+  }
+}
+
+/** The files and folders of a project that fs_read refuses, by the same names. Installed packages and git's own store are
+ *  not looked through. A link with such a name closes what it leads to inside the project. */
+function closedInProject(root: string): Array<{ path: string; folder: boolean }> {
+  const closed = new Map<string, boolean>();
+  const queue = [root];
+  let seen = 0;
+  while (queue.length > 0) {
+    const dir = queue.shift() as string;
+    if (seen >= MAX_PROJECT_ENTRIES) {
+      closed.set(dir, true);
+    } else {
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      if (dir !== root && entries.some((entry) => entry.name === "pyvenv.cfg")) continue;
+      for (const entry of entries) {
+        seen += 1;
+        const path = join(dir, entry.name);
+        const named = isProtectedRead(relative(root, path)) && !TEMPLATE_FILE.test(entry.name);
+        if (entry.isSymbolicLink()) {
+          const target = named ? real(path) : null;
+          if (target && target !== root && within(target, root)) closed.set(target, isFolder(target));
+        } else if (named) closed.set(path, entry.isDirectory());
+        else if (entry.isDirectory() && entry.name !== "node_modules" && entry.name !== ".git") queue.push(path);
+      }
+    }
+    if (closed.size > MAX_CLOSED) throw new Error(`This project holds more than ${MAX_CLOSED} key or secret files, which Faraday can't hide from a command. Nothing was run.`);
+  }
+  const tracked = closed.size > 0 ? trackedFiles(root) : new Set<string>();
+  return [...closed].filter(([path, folder]) => folder || !tracked.has(path)).map(([path, folder]) => ({ path, folder }));
+}
+
 /** The bwrap arguments up to "--". Later binds cover earlier ones, so the order is: hide, show, allow changes, lock, hide secrets. */
 export function reachPrefix(options: PrefixOptions): string[] {
   const { reach } = options;
@@ -235,7 +293,13 @@ export function reachPrefix(options: PrefixOptions): string[] {
   // A repository folder that is itself a mount point cannot be moved aside and replaced with one whose settings are open.
   for (const path of git.pinned) for (const at of names(path)) out.push("--bind", path, at);
   for (const path of git.locked) for (const at of names(path)) out.push("--ro-bind", path, at);
+  // Before the masks below, which must stay on top.
+  if (reach.lock) for (const path of [...git.writable, ...git.pinned, ...reach.lock]) for (const at of names(path)) out.push("--ro-bind", path, at);
   out.push(...denyMaskArgs(options.dataDirSecrets.filter((path) => within(path, realRoot))));
+  // What fs_read refuses inside the project is closed to commands too, or "cat .e*" reads it.
+  for (const { path, folder } of closedInProject(realRoot)) {
+    for (const at of names(path)) out.push(...(folder ? ["--tmpfs", at] : ["--ro-bind", "/dev/null", at]));
+  }
   // Faraday's data folder can be moved anywhere, also under a system folder that commands are shown whole.
   for (const data of dataDirs()) {
     if (existsSync(data) && SYSTEM_FOLDERS.some((folder) => within(data, folder))) out.push("--tmpfs", data);
@@ -255,9 +319,13 @@ export function reachPrefix(options: PrefixOptions): string[] {
   }
   const settings = safeGitSettings(home);
   if (settings && !within(home, realRoot)) out.push("--ro-bind", settings, join(home, ".gitconfig"));
-  out.push("--setenv", "TMPDIR", "/tmp", "--chdir", root);
+  // The job's scratch folder, which lasts from one command to the next. A short path inside, for programs that make sockets in it.
+  if (reach.scratch) out.push("--bind", reach.scratch, SCRATCH_INSIDE);
+  out.push("--setenv", "TMPDIR", reach.scratch ? SCRATCH_INSIDE : "/tmp", "--chdir", root);
   return out;
 }
+
+const SCRATCH_INSIDE = "/tmp/job";
 
 const PRINTER_COMMANDS = /(^|[\s;&|(])(lp|lpr|lpstat|lpadmin|lpoptions|lpq|cancel)(\s|$)/;
 const SERVICE_COMMANDS = /(^|[\s;&|(])(docker|podman|systemctl|journalctl|loginctl|notify-send|xdg-open|xdotool|wmctrl|xrandr|gsettings|dbus-send|gdbus|busctl|nmcli)(\s|$)/;

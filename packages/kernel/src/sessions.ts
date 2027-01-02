@@ -8,6 +8,7 @@ import type { CommandResult } from "@faraday/sys";
 import { ConfigStore } from "./config.ts";
 import { Store } from "./store.ts";
 import { cleanManualTitle } from "./sessionTitle.ts";
+import { pickedTarget, readTarget } from "./chatTarget.ts";
 import { bindCtx, isDir } from "./serviceTypes.ts";
 import type { FaradayService } from "./service.ts";
 
@@ -17,6 +18,13 @@ export interface SessionsContext {
   audit: (kind: string, summary: string, options?: { sessionId?: string; runId?: string; data?: Record<string, unknown> }) => unknown;
   /** Stays on the class. Passed as a closure so the event sequence is unchanged. */
   emitEvent: FaradayService["emitEvent"];
+}
+
+/** Gives a chat its own provider and model, or "auto" to let Faraday choose again. */
+export function setTarget(ctx: SessionsContext, id: string, value: unknown): SessionRecord {
+  if (!ctx.store.getSession(id)) throw new Error("Session not found.");
+  ctx.store.setSessionTarget(id, pickedTarget(readTarget(value, ctx.config.config.models)) ?? null);
+  return ctx.store.getSession(id)!;
 }
 
 export function addWorkspace(ctx: SessionsContext, input: { path: string; name?: string; private?: boolean; create?: boolean }): Workspace {
@@ -29,8 +37,10 @@ export function addWorkspace(ctx: SessionsContext, input: { path: string; name?:
     if (!input.create) throw new Error(`Folder does not exist: ${full}`);
     mkdirSync(full, { recursive: true });
   }
-  const existing = ctx.store.getWorkspaceByPath(full);
+  let existing = ctx.store.getWorkspaceByPath(full);
   if (existing) {
+    // A project added again loses its own "on" and follows the main switch.
+    if (existing.handsOff) existing = ctx.store.setWorkspaceHandsOff(existing.id, undefined) ?? existing;
     ctx.store.setWorkspaceRemoved(existing.id, null);
     if (input.private !== undefined) {
       const updated = ctx.store.setWorkspacePrivate(existing.id, Boolean(input.private));
@@ -98,7 +108,7 @@ export async function runOwnerCommand(ctx: SessionsContext, workspaceId: string,
   }
 }
 
-export function createSession(ctx: SessionsContext, workspaceId: string, title?: string): SessionRecord {
+export function createSession(ctx: SessionsContext, workspaceId: string, title?: string, parentId?: string): SessionRecord {
   const workspace = ctx.store.getWorkspace(workspaceId);
   if (!workspace) throw new Error("Workspace not found.");
   const session: SessionRecord = {
@@ -107,6 +117,7 @@ export function createSession(ctx: SessionsContext, workspaceId: string, title?:
     title: title?.trim().slice(0, 120) || "New session",
     createdAt: nowUnix(),
     updatedAt: nowUnix(),
+    ...(parentId ? { parentId } : {}),
   };
   ctx.store.createSession(session);
   ctx.emitEvent(session.id, undefined, "session.created", { workspaceId, title: session.title });
@@ -139,6 +150,7 @@ export function renameSession(ctx: SessionsContext, sessionId: string, title: st
 export function createSessionsApi(ctx: SessionsContext) {
   return {
     addWorkspace: bindCtx(ctx, addWorkspace),
+    setTarget: bindCtx(ctx, setTarget),
     setWorkspacePrivate: bindCtx(ctx, setWorkspacePrivate),
     removeWorkspace: bindCtx(ctx, removeWorkspace),
     runOwnerCommand: bindCtx(ctx, runOwnerCommand),

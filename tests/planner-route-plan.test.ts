@@ -60,9 +60,12 @@ function providers(ids: string[]): Candidate[] {
   return ids.map((providerId) => ({ providerId, model: "m1", automatable: true, pools: [] }));
 }
 
-function step(id: string, kind: StepKind, dependsOn: string[] = []): PlanStep {
-  return { id, title: `${id} title`, kind, dependsOn };
+function step(id: string, kind: StepKind, dependsOn: string[] = [], title = `${id} title`): PlanStep {
+  return { id, title, kind, dependsOn };
 }
+
+/** A sensitive part, so that even a one-part plan is reviewed. */
+const signIn = (id: string, dependsOn: string[] = []): PlanStep => step(id, "build", dependsOn, "change the sign-in check");
 
 function plan(steps: PlanStep[], isPrivate = false): RoutingPlan {
   return { id: "plan-1", task: "test task", private: isPrivate, origin: "owner", steps };
@@ -104,7 +107,7 @@ test("a private plan routes every step local and drops the verify step", () => {
   addPool(db, ledger, { id: "wide", provider: "a", kind: "subscription", limit: 100, used: 0, resetAt: RESET });
 
   const routed = routePlan(
-    plan([step("s1", "research"), step("s2", "build", ["s1"])], true),
+    plan([step("s1", "research"), signIn("s2", ["s1"])], true),
     deps(ledger, providers(["a"]), { a: 0.9 }),
     NOW,
   );
@@ -121,7 +124,7 @@ test("a build step adds a review step with a different provider", () => {
   addPool(db, ledger, { id: "pb", provider: "b", kind: "subscription", limit: 100, used: 0, resetAt: RESET });
 
   const routed = routePlan(
-    plan([step("s1", "build")]),
+    plan([signIn("s1")]),
     deps(ledger, providers(["a", "b"]), { a: 0.9, b: 0.8 }),
     NOW,
   );
@@ -142,7 +145,7 @@ test("with one provider above the fit floor, droppedVerify is set and no verify 
   addPool(db, ledger, { id: "pb", provider: "b", kind: "subscription", limit: 100, used: 0, resetAt: RESET });
 
   const routed = routePlan(
-    plan([step("s1", "build")]),
+    plan([signIn("s1")]),
     // b is below the 0.2 floor for every kind, so it cannot take a review.
     deps(ledger, providers(["a", "b"]), { a: 0.9, b: 0.1 }),
     NOW,
@@ -160,7 +163,7 @@ test("generated verify step ID avoids colliding with an existing step ID", () =>
   addPool(db, ledger, { id: "pb", provider: "b", kind: "subscription", limit: 100, used: 0, resetAt: RESET });
 
   const routed = routePlan(
-    plan([step("s1", "build"), step("s1-verify", "research")]),
+    plan([signIn("s1"), step("s1-verify", "research")]),
     deps(ledger, providers(["a", "b"]), { a: 0.9, b: 0.8 }),
     NOW,
   );

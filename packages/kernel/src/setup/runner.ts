@@ -6,8 +6,8 @@ import { lstat, mkdtemp, mkdir, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { clampText } from "@faraday/protocol";
-import type { FarConfig, SetupJobState } from "@faraday/protocol";
-import { probeSandbox, runSandboxedCommand } from "@faraday/sys";
+import type { Action, ApprovalDecision, FarConfig, PolicyVerdict, SetupJobState } from "@faraday/protocol";
+import { confineWorkspace, probeSandbox, runSandboxedCommand } from "@faraday/sys";
 import type { Store } from "../store.ts";
 import { measureLoaded, probeToolCall, readLoaded } from "./models.ts";
 import { BENCH_TASKS, type BenchTask } from "./tasks.ts";
@@ -295,9 +295,15 @@ async function writeFiles(root: string, files: Record<string, string>): Promise<
   }
 }
 
+/** Nobody watches a model test, so it gets a yes only for changes and shut-in commands in its own copy. */
+export function benchDecision(action: Action, verdict: PolicyVerdict): ApprovalDecision {
+  const ownCopy = ["approval_required", "own_rules", "startup_file", "chosen_name"].includes(verdict.code);
+  return ownCopy && ["write", "destructive", "execute"].includes(action.kind) && action.args?.network !== true ? "once" : "deny";
+}
+
 /**
- * The real executor: a temp data folder, a temp workspace, and a throwaway FaradayService that auto-approves
- * inside itself only. The daemon's own data, files and sessions are never touched.
+ * The real executor: a temp data folder, a temp workspace, and a throwaway FaradayService that approves
+ * changes inside its own copy only. The daemon's own data, files and sessions are never touched.
  */
 export function createServiceExecutor(hostConfig: () => Pick<FarConfig, "models" | "search" | "privacy">): TaskExecutor {
   return async (task, ctx) => {
@@ -311,6 +317,8 @@ export function createServiceExecutor(hostConfig: () => Pick<FarConfig, "models"
     const svc = new FaradayService({ dataDir: join(root, "data"), seedSample: false, startScheduler: false });
     try {
       await writeFiles(workspaceDir, task.files);
+      // A tested model gets its own copy and the system's programs: every tool and command, and the check afterwards.
+      confineWorkspace(workspaceDir);
       svc.config.updateModels({ ...host.models, localModel: ctx.model, localTimeoutMs: ctx.timeoutMs, fastEngine: { ...host.models.fastEngine, enabled: false } });
       svc.config.updateSearch(host.search);
       svc.config.updatePrivacy(host.privacy);
@@ -320,7 +328,7 @@ export function createServiceExecutor(hostConfig: () => Pick<FarConfig, "models"
       await svc.init();
       const workspace = svc.sessions.addWorkspace({ path: workspaceDir, name: "Benchmark copy" });
       const session = svc.sessions.createSession(workspace.id);
-      const handle = svc.runControl.startTurn(session.id, { text: task.prompt, mode: "build", access: "auto", route: "private" }, { approve: async () => "once" });
+      const handle = svc.runControl.startTurn(session.id, { text: task.prompt, mode: "build", access: "auto", route: "private" }, { approve: async (action, verdict) => benchDecision(action, verdict) });
       const runPromise = svc.runControl.waitForRun(handle.runId);
       const onAbort = (): void => svc.runControl.cancelRun(handle.runId);
       ctx.signal.addEventListener("abort", onAbort, { once: true });
@@ -347,8 +355,11 @@ export function createServiceExecutor(hostConfig: () => Pick<FarConfig, "models"
       const modelCalls = svc.store.listMetrics(4000).filter((m) => m.kind === "model_call" && m.meta?.runId === handle.runId);
       const tokensOut = modelCalls.reduce((sum, m) => sum + m.tokensOut, 0);
       const durationMs = modelCalls.reduce((sum, m) => sum + m.durationMs, 0);
-      await writeFile(join(workspaceDir, "__reply.txt"), result.text ?? "", "utf8");
-      await writeFile(join(workspaceDir, "__check.mjs"), task.check, "utf8");
+      // The model may have left a link under either name, and this write is not sandboxed: replace, never follow.
+      for (const [name, text] of [["__reply.txt", result.text ?? ""], ["__check.mjs", task.check]]) {
+        await rm(join(workspaceDir, name), { recursive: true, force: true });
+        await writeFile(join(workspaceDir, name), text, { flag: "wx" });
+      }
       const command = "node __check.mjs";
       const check = await runSandboxedCommand({ workspaceRoot: workspaceDir, command, timeoutMs: CHECK_TIMEOUT_MS, modelWrote: true });
       const passed = !timedOut && !result.error && check.exitCode === 0;

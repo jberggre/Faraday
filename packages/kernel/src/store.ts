@@ -1,5 +1,6 @@
 // SQLite event store and projections. One writer, WAL, append-only events.
 
+import { ownerAlive, processBorn } from "./runOwner.ts";
 import { rankFacts } from "./remember.ts";
 import { mkdirSync, realpathSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
@@ -32,6 +33,7 @@ import type {
   RunRecord,
   RunStatus,
   SessionRecord,
+  PickedTarget,
   SkillRecord,
   Workspace,
   WrappedAppGrant,
@@ -46,6 +48,8 @@ type Row = Record<string, unknown>;
 export const INTERRUPTED_RUN_MESSAGE = "The daemon stopped while this run was in progress. Check the work and send the request again.";
 export const INTERRUPTED_LANE_MESSAGE = "The daemon stopped while this helper task was in progress. Start the task again if it is still needed.";
 
+const SESSIONS = "SELECT *, (SELECT parent_id FROM session_parents p WHERE p.session_id = sessions.id) AS parent_id FROM sessions";
+
 export class Store {
   readonly db: DatabaseSync;
 
@@ -58,6 +62,7 @@ export class Store {
     this.db = new DatabaseSync(filePath);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;");
     this.migrate();
+    this.linkOldPlanParts();
   }
 
   close(): void {
@@ -95,6 +100,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS checkpoints (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL, session_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
         path TEXT NOT NULL, existed INTEGER NOT NULL, before TEXT, after TEXT, created_at INTEGER NOT NULL, reverted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS session_parents (session_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS run_owners (
+        run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, born TEXT, stop_requested INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS approvals (
         id TEXT PRIMARY KEY, session_id TEXT, run_id TEXT, action_json TEXT NOT NULL, status TEXT NOT NULL,
@@ -194,6 +203,10 @@ export class Store {
     this.db.exec("UPDATE fence_receipts SET summary = '' WHERE summary <> ''");
     // Set when the owner takes a project off the list. Its chats and files stay.
     if (!this.all<{ name: string }>("PRAGMA table_info(workspaces)").some((c) => c.name === "removed_at")) this.db.exec("ALTER TABLE workspaces ADD COLUMN removed_at INTEGER");
+    if (!this.all<{ name: string }>("PRAGMA table_info(workspaces)").some((c) => c.name === "hands_off")) this.db.exec("ALTER TABLE workspaces ADD COLUMN hands_off INTEGER NOT NULL DEFAULT 0");
+    if (!this.all<{ name: string }>("PRAGMA table_info(workspaces)").some((c) => c.name === "hands_off_never")) this.db.exec("ALTER TABLE workspaces ADD COLUMN hands_off_never INTEGER NOT NULL DEFAULT 0");
+    if (!this.all<{ name: string }>("PRAGMA table_info(runners)").some((c) => c.name === "hours")) this.db.exec("ALTER TABLE runners ADD COLUMN hours TEXT");
+    if (!this.all<{ name: string }>("PRAGMA table_info(runners)").some((c) => c.name === "waiting_from")) this.db.exec("ALTER TABLE runners ADD COLUMN waiting_from INTEGER");
     const skillCols = this.all<{ name: string }>("PRAGMA table_info(skills)");
     const names = new Set(skillCols.map((c) => c.name));
     if (!names.has("enabled")) this.db.exec("ALTER TABLE skills ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1");
@@ -210,6 +223,7 @@ export class Store {
     // Window folder, so a closed window can be reopened in the same folder after a restart.
     const handoffCols = new Set(this.all<{ name: string }>("PRAGMA table_info(handoffs)").map((c) => c.name));
     if (!handoffCols.has("cwd")) this.db.exec("ALTER TABLE handoffs ADD COLUMN cwd TEXT");
+    if (!this.all<{ name: string }>("PRAGMA table_info(sessions)").some((c) => c.name === "target_json")) this.db.exec("ALTER TABLE sessions ADD COLUMN target_json TEXT");
   }
 
   // -------------------------------------------------------------------------
@@ -223,6 +237,10 @@ export class Store {
       result.at,
       result.note,
     );
+  }
+
+  deleteConnectionCheck(id: string): void {
+    this.exec("DELETE FROM connection_checks WHERE id = ?", id);
   }
 
   loadConnectionChecks(): Record<string, { ok: boolean; at: number; note: string }> {
@@ -329,6 +347,17 @@ export class Store {
     this.exec("UPDATE workspaces SET removed_at = ? WHERE id = ?", at, id);
   }
 
+  /** Undefined follows the main switch. */
+  setWorkspaceHandsOff(id: string, flag: boolean | undefined): Workspace | undefined {
+    this.exec("UPDATE workspaces SET hands_off = ?, hands_off_never = ? WHERE id = ?", flag === true ? 1 : 0, flag === false ? 1 : 0, id);
+    return this.getWorkspace(id);
+  }
+
+  setWorkspaceName(id: string, name: string): Workspace | undefined {
+    this.exec("UPDATE workspaces SET name = ? WHERE id = ?", name, id);
+    return this.getWorkspace(id);
+  }
+
   setWorkspacePrivate(id: string, flag: boolean): Workspace | undefined {
     this.exec("UPDATE workspaces SET private = ? WHERE id = ?", flag ? 1 : 0, id);
     return this.getWorkspace(id);
@@ -347,13 +376,20 @@ export class Store {
       session.updatedAt,
       session.lastMessage ?? null,
     );
+    if (session.parentId) this.exec("INSERT OR REPLACE INTO session_parents (session_id, parent_id) VALUES (?, ?)", session.id, session.parentId);
     return session;
+  }
+
+  /** Null goes back to letting Faraday choose. */
+  setSessionTarget(id: string, target: PickedTarget | null): void {
+    this.exec("UPDATE sessions SET target_json = ? WHERE id = ?", target ? JSON.stringify({ provider: target.provider, model: target.model }) : null, id);
   }
 
   /** Removes a chat and everything recorded in it, its audit rows included, which carry goals and file names. */
   deleteSession(id: string): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.exec("DELETE FROM session_parents WHERE session_id = ? OR parent_id = ?", id, id);
       for (const table of ["events", "runs", "artifacts", "checks", "checkpoints", "approvals", "questions", "grants", "audit"]) this.exec(`DELETE FROM ${table} WHERE session_id = ?`, id);
       this.exec("DELETE FROM sessions WHERE id = ?", id);
       this.db.exec("COMMIT");
@@ -410,12 +446,30 @@ export class Store {
   }
 
   getSession(id: string): SessionRecord | undefined {
-    const row = this.one<Row>("SELECT * FROM sessions WHERE id = ?", id);
+    const row = this.one<Row>(`${SESSIONS} WHERE id = ?`, id);
     return row ? mapSession(row) : undefined;
   }
 
   listSessions(limit = 60): SessionRecord[] {
-    return this.all<Row>("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?", limit).map(mapSession);
+    const listed = this.all<Row>(`${SESSIONS} ORDER BY updated_at DESC LIMIT ?`, limit).map(mapSession);
+    // A listed part brings the chat it belongs under, however long ago that chat was touched.
+    const have = new Set(listed.map((s) => s.id));
+    for (const part of [...listed]) {
+      if (!part.parentId || have.has(part.parentId)) continue;
+      have.add(part.parentId);
+      const parent = this.getSession(part.parentId);
+      if (parent) listed.push(parent);
+    }
+    return listed;
+  }
+
+  /** Plan parts made before the link was kept: the record of each says which chat and which job it was. */
+  linkOldPlanParts(): void {
+    this.exec(
+      `INSERT OR IGNORE INTO session_parents (session_id, parent_id)
+       SELECT r.session_id, a.session_id FROM audit a JOIN runs r ON r.id = json_extract(a.data, '$.childRunId')
+       WHERE a.kind = 'plan.local' AND a.session_id IS NOT NULL AND r.session_id <> a.session_id`,
+    );
   }
 
   /** Sessions still holding the default title, with the prompt of their first turn when one exists. */
@@ -509,6 +563,7 @@ export class Store {
       run.prompt,
       run.startedAt,
     );
+    this.exec("INSERT OR REPLACE INTO run_owners (run_id, pid, born) VALUES (?, ?, ?)", run.id, process.pid, processBorn(process.pid));
     return run;
   }
 
@@ -532,10 +587,39 @@ export class Store {
     return this.all<Row>("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at ASC", sessionId).map(mapRun);
   }
 
+  runOwner(runId: string): { pid: number; born: string | null } | null {
+    const row = this.all<{ pid: number; born: string | null }>("SELECT pid, born FROM run_owners WHERE run_id = ?", runId)[0];
+    return row ? { pid: Number(row.pid), born: row.born } : null;
+  }
+
+  requestStop(runId: string): void {
+    this.exec("UPDATE run_owners SET stop_requested = 1 WHERE run_id = ?", runId);
+  }
+
+  /** Unfinished runs of this process that someone else asked to stop. */
+  stopRequested(pid: number): string[] {
+    return this.all<{ id: string }>(
+      "SELECT r.id AS id FROM run_owners o JOIN runs r ON r.id = o.run_id WHERE o.stop_requested = 1 AND o.pid = ? AND r.status NOT IN ('done','failed','cancelled')",
+      pid,
+    ).map((row) => row.id);
+  }
+
+  /** Unfinished runs another process is working on. */
+  runsOfOthers(pid: number): Array<{ id: string; sessionId: string }> {
+    return this.all<{ id: string; session_id: string }>(
+      "SELECT r.id AS id, r.session_id AS session_id FROM run_owners o JOIN runs r ON r.id = o.run_id WHERE o.pid <> ? AND r.status NOT IN ('done','failed','cancelled')",
+      pid,
+    ).map((row) => ({ id: row.id, sessionId: row.session_id }));
+  }
+
   /** Marks runs left open by a crash or stop as failed. Returns them so the caller can close out their chats. */
   recoverInterruptedRuns(): Array<{ id: string; sessionId: string }> {
     const now = nowUnix();
-    const rows = this.all<{ id: string; session_id: string }>("SELECT id, session_id FROM runs WHERE status NOT IN ('done','failed','cancelled')");
+    // A run of another process that is still working is left alone: failing it here would not end it, only hide it from Stop.
+    const rows = this.all<{ id: string; session_id: string }>("SELECT id, session_id FROM runs WHERE status NOT IN ('done','failed','cancelled')").filter((row) => {
+      const owner = this.runOwner(row.id);
+      return !owner || owner.pid === process.pid || !ownerAlive(owner);
+    });
     for (const row of rows) {
       this.exec(
         "UPDATE runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?",
@@ -779,6 +863,11 @@ export class Store {
     );
   }
 
+  /** What model calls have cost since a moment, however many other records there are. */
+  sumModelCost(sinceSeconds: number): number {
+    return Number(this.all<Row>("SELECT SUM(cost_usd) AS total FROM metrics WHERE kind = 'model_call' AND at >= ?", sinceSeconds)[0]?.total ?? 0);
+  }
+
   listMetrics(limit = 200): MetricEntry[] {
     return this.all<Row>("SELECT * FROM metrics ORDER BY at DESC LIMIT ?", limit).map(mapMetric);
   }
@@ -959,7 +1048,7 @@ export class Store {
       `UPDATE runners SET title = ?, objective = ?, mode = ?, access = ?, route = ?, skills_json = ?, helper_id = ?, status = ?,
         max_turns = ?, max_minutes = ?, checkin_seconds = ?, max_iterations = ?, exit_condition = ?, schedule_json = ?, next_run_at = ?, budget_tokens = ?, budget_usd = ?,
         turns = ?, iterations = ?, session_id = ?, last_run_id = ?, last_error = ?, stop_reason = ?, progress_json = ?, updated_at = ?,
-        started_at = ?, finished_at = ?, next_checkin_at = ?, last_checkin_at = ? WHERE id = ?`,
+        started_at = ?, finished_at = ?, next_checkin_at = ?, last_checkin_at = ?, hours = ?, waiting_from = ? WHERE id = ?`,
       next.title,
       next.objective,
       next.mode,
@@ -989,6 +1078,8 @@ export class Store {
       next.finishedAt ?? null,
       next.nextCheckinAt ?? null,
       next.lastCheckinAt ?? null,
+      next.hours ?? null,
+      next.waitingFrom ?? null,
       id,
     );
     return next;
@@ -1445,17 +1536,21 @@ function mapWorkspace(row: Row): Workspace {
     path: str(row.path),
     isGit: Boolean(row.is_git),
     private: Boolean(row.private),
+    ...(row.hands_off ? { handsOff: true } : row.hands_off_never ? { handsOff: false } : {}),
     createdAt: num(row.created_at),
   };
 }
 function mapSession(row: Row): SessionRecord {
+  const target = optStr(row.target_json);
   return {
+    ...(target ? { target: JSON.parse(target) as PickedTarget } : {}),
     id: str(row.id),
     workspaceId: str(row.workspace_id),
     title: str(row.title),
     createdAt: num(row.created_at),
     updatedAt: num(row.updated_at),
     lastMessage: optStr(row.last_message),
+    ...(row.parent_id ? { parentId: str(row.parent_id) } : {}),
   };
 }
 function mapEvent(row: Row): FaradayEvent {
@@ -1643,6 +1738,8 @@ function mapRunner(row: Row): RunnerRecord {
     finishedAt: row.finished_at === null ? undefined : num(row.finished_at),
     nextCheckinAt: row.next_checkin_at === null ? undefined : num(row.next_checkin_at),
     lastCheckinAt: row.last_checkin_at === null ? undefined : num(row.last_checkin_at),
+    hours: optStr(row.hours),
+    waitingFrom: row.waiting_from === null || row.waiting_from === undefined ? undefined : num(row.waiting_from),
   };
 }
 function mapLane(row: Row): LaneRecord {

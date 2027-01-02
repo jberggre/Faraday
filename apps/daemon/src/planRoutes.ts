@@ -1,12 +1,16 @@
 // Plan routes: make a plan from a task, read it, change or remove a step, approve (which starts the
 // run) and cancel. The server calls these only after the token check. They answer 404 "plans are off"
-// unless FARADAY_PLANS=1, read on every request. Nothing runs until the owner approves a plan.
+// when FARADAY_PLANS=0, read on every request. Nothing runs until the owner approves a plan.
 // The plan service is built lazily, once per FaradayService, on the ledger file in the data folder.
 import { staysLocal } from "../../../packages/kernel/src/reachRun.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { FaradayService } from "@faraday/kernel";
-import type { RoutedPlan } from "@faraday/protocol";
+import type { RoutedPlan, StepChoice } from "@faraday/protocol";
+import { DEFAULT_SESSION_TITLE, deriveSessionTitle } from "../../../packages/kernel/src/sessionTitle.ts";
 // Relative imports: the planner and ledger are not in the package index, and the worktree's node_modules resolves @faraday/kernel outside it.
+import { planFleet } from "../../../packages/kernel/src/fleet/planFleet.ts";
+import { listResources } from "../../../packages/kernel/src/resources.ts";
+import { modelFor, stepChoices } from "../../../packages/kernel/src/planner/stepChoices.ts";
 import { openLedger } from "../../../packages/kernel/src/ledger/openLedger.ts";
 import { PlanService, type StepRunners } from "../../../packages/kernel/src/planner/planService.ts";
 import { PlanStore } from "../../../packages/kernel/src/planner/planStore.ts";
@@ -24,7 +28,7 @@ export interface PlanRouteOptions {
 
 export interface PlanRouteResult {
   status: number;
-  body: { ok: true; plan: RoutedPlan; lastRun?: unknown } | { ok: false; error: string };
+  body: { ok: true; plan: RoutedPlan; lastRun?: unknown } | { ok: true; choices: StepChoice[] } | { ok: false; error: string };
 }
 
 type Body = Record<string, unknown>;
@@ -40,7 +44,8 @@ function planServiceFor(service: FaradayService, options: PlanRouteOptions, now:
     plannerModel: options.plannerModel ?? ((sessionId) => realPlannerModel(service, sessionId)),
     readyProviders: options.readyProviders ?? (() => realReadyProviders(service)),
     runners: { ...realRunners(service), ...options.runners },
-    // Reached only under FARADAY_PLANS=1: a helper step's limit error teaches the ledger its reset.
+    fleet: planFleet(service),
+    // Reached only while plans are on: a helper step's limit error teaches the ledger its reset.
     learnLimits: true,
   });
   services.set(service, { plans, db });
@@ -55,9 +60,9 @@ export function closePlans(service: FaradayService): void {
   cached.db.close();
 }
 
-/** Plans are off unless the daemon process has FARADAY_PLANS=1. */
+/** Plans are on unless the daemon process has FARADAY_PLANS=0. */
 export function isPlansEnabled(): boolean {
-  return process.env.FARADAY_PLANS === "1";
+  return process.env.FARADAY_PLANS !== "0";
 }
 
 /** Returns the most recent persisted plan id for a session when plans are enabled, else null. */
@@ -124,6 +129,8 @@ export async function routePlans(
     if (method === "POST" && action === "approve" && stepId === undefined) return ok(plans.approve(id, now).plan);
     if (method === "POST" && action === "retry" && stepId === undefined) return ok(plans.retry(id, now));
     if (method === "POST" && (action === "reject" || action === "cancel") && stepId === undefined) return ok(plans.reject(id));
+    const choicesFor = async (step: string) => stepChoices(plans.stepProviders(id, step, now), await listResources(service, now));
+    if (method === "GET" && action === "choices" && stepId !== undefined) return { status: 200, body: { ok: true, choices: await choicesFor(stepId) } };
     if (action === "steps" && stepId !== undefined) {
       if (method === "DELETE") return ok(plans.removeStep(id, stepId));
       if (method === "POST") {
@@ -131,7 +138,13 @@ export async function routePlans(
         const model = optionalString(body, "model");
         if (provider === null || model === null) return fail(400, "provider and model must be non-empty text");
         if (provider === undefined && model === undefined) return fail(400, "give a provider or a model");
-        return ok(plans.editStep(id, stepId, { provider, model }, now));
+        const current = plans.view(id)?.plan.steps.find((s) => s.id === stepId);
+        if (current === undefined) return fail(404, `plan ${id} has no step ${stepId}`);
+        const to = provider ?? current.provider;
+        const choices = await choicesFor(stepId);
+        // A provider that can't take the step is refused by the service, which says why.
+        const named = model === undefined && !choices.some((c) => c.id === to) ? undefined : modelFor(choices, to, model);
+        return ok(plans.editStep(id, stepId, { provider: to, model: named }, now));
       }
     }
     return null;
@@ -156,5 +169,9 @@ async function create(service: FaradayService, plans: PlanService, body: Body, n
   }
   // The caller can mark a task as untrusted outside text, never the reverse.
   const origin = body.origin === "untrusted" ? "untrusted" : "owner";
-  return ok(await plans.create({ task, sessionId, chatPrivate, origin }, now));
+  const plan = await plans.create({ task, sessionId, chatPrivate, origin }, now);
+  // A chat with a plan is no longer an empty one, which "New chat" would use again.
+  if (service.store.getSession(sessionId)?.title === DEFAULT_SESSION_TITLE) service.store.updateSession(sessionId, { title: deriveSessionTitle(task) });
+  // In a hands-off project a plan approves itself. Otherwise it waits for the owner.
+  return ok(plans.approveAlone(plan.id, now)?.plan ?? plan);
 }

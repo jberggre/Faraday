@@ -19,6 +19,10 @@ export interface SessionDetail {
   approvals: Approval[];
   questions?: OwnerQuestion[];
   planId?: string;
+  /** Nothing from this chat may go online. */
+  staysLocal?: boolean;
+  /** Why this chat can't use an agent app. */
+  appsBarred?: string;
   /** Ids of the attached files Faraday still keeps for this chat. */
   attachments?: string[];
 }

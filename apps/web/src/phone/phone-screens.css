@@ -1,0 +1,65 @@
+/* Cards and lists of the Today, Running, Projects and Settings screens. Scoped under .ph-app. */
+
+.ph-app .ph-block { display: flex; flex-direction: column; gap: 10px; }
+.ph-app .ph-eyebrow { padding: 0 6px; font-size: 12.5px; font-weight: 650; letter-spacing: 0.015em; color: var(--muted); }
+.ph-app .ph-list { display: flex; flex-direction: column; gap: 8px; }
+.ph-app .ph-empty { padding: 20px 16px; border: 1px solid var(--border); border-radius: 22px; background: var(--surface-solid); color: var(--muted); text-align: center; font-size: 14px; }
+
+.ph-app .ph-card { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 18px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface-solid); }
+.ph-app .ph-card.is-waiting { border-color: var(--gold); }
+.ph-app .ph-link-card { flex-direction: row; align-items: center; width: 100%; text-align: left; }
+.ph-app .ph-context { font-size: 12.5px; font-weight: 600; color: var(--ember-strong); overflow-wrap: anywhere; }
+.ph-app .ph-card-title { font-size: 16.5px; font-weight: 650; line-height: 1.35; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+/* Everything that will happen is on the page: long lines wrap, and nothing is cut or scrolled out of sight. */
+.ph-app .ph-preview { margin: 0; max-height: none; overflow: visible; padding: 13px 15px; border: 1px solid var(--border); border-radius: 18px; background: var(--bg-deep); color: var(--text); font-family: var(--font-mono); font-size: 12.5px; line-height: 1.58; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+
+.ph-app .ph-actions { display: flex; gap: 10px; }
+.ph-app .ph-actions > * { flex: 1; }
+.ph-app .ph-pill-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; min-width: 44px; padding: 10px 18px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface-2); color: var(--text); font-size: 14.5px; font-weight: 600; text-align: center; overflow-wrap: anywhere; }
+.ph-app .ph-pill-btn:active:not(:disabled) { transform: scale(0.98); }
+.ph-app .ph-pill-btn.is-primary { background: var(--ember); border-color: var(--ember); color: var(--text); }
+.ph-app .ph-pill-btn.is-deny { color: var(--bad); }
+.ph-app .ph-pill-btn.is-danger { background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 35%, transparent); color: var(--bad); }
+.ph-app .ph-pill-btn.is-armed { background: color-mix(in srgb, var(--bad) 32%, var(--surface-solid)); border-color: var(--bad); color: var(--text); }
+.ph-app .ph-small-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 46px; min-width: 46px; padding: 0 15px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface-solid); color: var(--ember-strong); font-size: 13.5px; font-weight: 600; }
+.ph-app .ph-small-btn.is-ember { background: var(--ember); border-color: var(--ember); color: var(--text); }
+
+.ph-app .ph-options { display: flex; flex-direction: column; gap: 8px; }
+.ph-app .ph-option { width: 100%; min-height: 46px; padding: 11px 16px; border: 1px solid var(--border); border-radius: 18px; background: var(--surface-2); font-weight: 550; overflow-wrap: anywhere; }
+.ph-app .ph-answer { display: flex; align-items: center; gap: 8px; }
+.ph-app .ph-answer input, .ph-app .ph-answer input:focus { flex: 1; min-width: 0; width: auto; height: 48px; min-height: 48px; padding: 10px 16px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--field); box-shadow: none; outline: none; color: var(--text); font-size: 16px; }
+.ph-app .ph-answer input:focus { border-color: var(--ember); box-shadow: 0 0 0 2px var(--ember-soft); }
+.ph-app .ph-answer .ph-pill-btn { flex: none; }
+
+/* Running jobs */
+.ph-app .ph-run { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 4px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface-solid); }
+.ph-app .ph-run-open { flex: 1; min-width: 0; min-height: 64px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; border-radius: 18px; }
+.ph-app .ph-run-title { display: flex; align-items: center; gap: 9px; min-width: 0; font-size: 15.5px; font-weight: 650; }
+.ph-app .ph-run-meta { font-size: 13px; font-weight: 550; color: var(--ember-strong); overflow-wrap: anywhere; }
+.ph-app .ph-run-step { font-size: 13.5px; color: var(--muted); overflow-wrap: anywhere; }
+.ph-app .ph-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ember-strong); animation: ph-pulse 1.6s ease-in-out infinite; }
+@keyframes ph-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.84); } }
+.ph-app .ph-stop-zone { display: flex; flex-direction: column; margin-top: 34px; padding-top: 20px; }
+
+/* Lists of chats (Projects, Today) */
+.ph-app .ph-panel { display: flex; flex-direction: column; gap: 2px; padding: 6px; border: 1px solid var(--border); border-radius: 24px; background: var(--surface-solid); }
+.ph-app .ph-chat-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; width: 100%; min-height: 52px; padding: 12px 14px; border-radius: 18px; text-align: left; }
+.ph-app .ph-chat-row.is-stacked { flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px; }
+.ph-app .ph-chat-row:active { background: var(--surface-3); }
+.ph-app .ph-chat-row-title { min-width: 0; font-weight: 550; overflow-wrap: anywhere; }
+.ph-app .ph-project-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 6px; }
+.ph-app .ph-project-name { font-size: 18px; font-weight: 650; letter-spacing: -0.015em; overflow-wrap: anywhere; }
+.ph-app .ph-brief > li { display: flex; flex-direction: column; gap: 2px; padding: 10px 14px; }
+.ph-app .ph-brief-label { font-size: 12.5px; font-weight: 650; color: var(--ember-strong); }
+
+/* Settings */
+.ph-app .ph-switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; min-height: 48px; }
+.ph-app .ph-switch-title { display: block; font-size: 16px; font-weight: 600; }
+.ph-app .ph-track { position: relative; flex: none; width: 52px; height: 30px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface-3); }
+.ph-app .ph-thumb { position: absolute; top: 2px; left: 2px; width: 24px; height: 24px; border-radius: 50%; background: var(--text-soft); transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
+.ph-app .ph-switch[aria-checked="true"] .ph-track { background: var(--ember); border-color: var(--ember); }
+.ph-app .ph-switch[aria-checked="true"] .ph-thumb { transform: translateX(22px); background: var(--text); }
+
+/* Home with no chat */
+.ph-app .ph-none { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 56px 20px 32px; text-align: center; }
+.ph-app .ph-none strong { font-size: 17px; font-weight: 650; }

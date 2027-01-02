@@ -7,6 +7,7 @@ import type { NotifyFn } from "../types.ts";
 import { Badge, Button, Card, EmptyState, Icon, SectionHeader, fmtDateTime, statusTone, timeAgo } from "../ui.tsx";
 import { HarnessSettingsPanel } from "../HarnessPanels.tsx";
 import { UpdateCard } from "../UpdateCard.tsx";
+import { FaradayPictureCard } from "../FaradayPicture.tsx";
 import { ModelsTab } from "../setup/ModelsTab.tsx";
 
 const ACCESS_COPY: Record<AccessMode, { title: string; text: string }> = {
@@ -235,6 +236,7 @@ export function ControlPage({
 
       {(general || tab === "agent") && <UpdateCard notify={notify} />}
 
+      {general && <FaradayPictureCard notify={notify} />}
       {tab === "agent" && <HarnessSettingsPanel state={state} refresh={refresh} notify={notify} />}
       {tab === "models" && <ModelsTab onOpenWizard={() => openWizard?.()} />}
 

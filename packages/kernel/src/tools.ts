@@ -1,8 +1,12 @@
 // Tool gateway: every tool declares a typed Action and preview before it runs.
 // File handlers never receive a raw shell; paths are checked against the workspace.
 
+import { realTarget } from "./reach.ts";
+import { HELD_NOTE, namesHeld } from "./heldFiles.ts";
+import { dataFiles } from "./helperCopy.ts";
 import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { rememberTools, type NewSchedule } from "./remember.ts";
+import { missionTool, type MissionInput } from "./jobOffer.ts";
 import { watchTool, type WatchInput } from "./watch.ts";
 import { mailTools, type MailAccess } from "./mail/tools.ts";
 import { chatSearchTool } from "./chatSearch.ts";
@@ -10,35 +14,47 @@ import { mkdir, open, readFile } from "node:fs/promises";
 import { writeWhole } from "./writeWhole.ts";
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { Action, Workspace } from "@faraday/protocol";
-import { clampText, newId } from "@faraday/protocol";
+import { clampText, newId, NOBODY_ANSWERED } from "@faraday/protocol";
 import { insideConfined, isConfined, outOfReach, runCommand } from "@faraday/sys";
 import type { CommandReach } from "@faraday/sys";
 import { isProtectedRead } from "./policy.ts";
-import { commandAccess, commandReach, hidesOwnData, hidesSignIn, markPersonal, mayShow, mayShowOutside, strictReach, toolPath } from "./reachRun.ts";
+import { commandAccess, commandReach, commandView, hidesOwnData, hidesSignIn, markPersonal, mayShow, mayShowOutside, strictReach, toolPath } from "./reachRun.ts";
 import type { ReachState } from "./reachRun.ts";
 import { hideSecrets, within } from "./reach.ts";
 import { keepOutput, readOutput } from "./commandOutput.ts";
 import { lookWithOllama } from "./imageCheck.ts";
 import { canTryAgain, type PictureRecord } from "./pictureRender.ts";
 import { buildOutline } from "./fileOutline.ts";
+import { make3dModelTool } from "./make3dModel.ts";
 import { applyLineRangeEdit, hashLines } from "./lineRangeEdit.ts";
 import { autoCheck, countFileLines, rangeText } from "./editLines.ts";
 import { fetchReadable, parseFetchUrl } from "./webFetch.ts";
 import { refuseNonUtf8 } from "./utf8File.ts";
 import { withOffice } from "./officeTools.ts";
 import { officeKind, officeLines, readOfficeLines } from "./office/index.ts";
+import { isShutIn } from "./orchestrator.ts";
 
 export { parseFetchUrl };
 
 export interface ToolContext {
+  /** Set for a command that runs without a card: paths it may not change. */
+  lock?: string[];
   workspace: Workspace;
   sessionId: string;
   runId: string;
   privateMode: boolean;
   // Searches already run in this run, keyed by normalized query, with their output.
   searchMemo?: Map<string, string>;
+  /** Commands of this run that failed for want of a network, which the same command would lack again. */
+  offline?: Set<string>;
+  /** Commands of this run that ran out of time: how often, and the longest limit one of them had. */
+  timeouts?: Map<string, { count: number; limit: number }>;
   // What this run may reach outside the project (reachRun.ts). Left out: the project only.
   reach?: ReachState;
+  /** The job's scratch folder (workFolder.ts). before and after go round each command that can write to it. */
+  scratch?: { dir(): string | undefined; before(): void; after(): void };
+  /** Why a file tool may not make a new thing at this path, or null. */
+  stray?: (full: string) => string | null;
   /** fs_write must make a new file and fail if anything is already at the path. */
   createOnly?: boolean;
   // Full output of this run's commands, by id, so the model can look further into one instead of running it again.
@@ -54,6 +70,8 @@ export interface ToolContext {
     /** The approval card for a watch; throws when it cannot be set up. */
     describeWatch?: (input: WatchInput) => string;
     addWatch?: (input: WatchInput) => string;
+    describeMission?: (job: MissionInput) => string;
+    addMission?: (job: MissionInput) => string;
     /** What the owner wrote to start this run. */
     ownerWords?: () => string;
     factStaysLocal?: () => boolean;
@@ -71,6 +89,7 @@ export interface ToolContext {
     browserCheck: (url?: string, fullPage?: boolean) => Promise<string>;
     monitorReport: () => string;
     makePicture?: (input: { prompt: string; workflow?: string }) => Promise<PictureRecord>;
+    make3dModel?: (request: string, picture?: string) => Promise<ToolResult>;
   };
 }
 
@@ -89,7 +108,11 @@ export interface ToolResult {
   title?: string;
   /** Ends the run with this line for the owner, so the model cannot go round it or say something else. */
   final?: string;
+  /** The command that just failed for want of network, so the owner can be asked to run it with network. */
+  needsNetwork?: string;
   artifact?: { kind: "diff" | "plan" | "report" | "check" | "document" | "picture"; title: string; body: string };
+  /** A second card for the same result, such as a preview picture. */
+  extraArtifact?: ToolResult["artifact"];
 }
 
 export interface ToolDefinition {
@@ -252,6 +275,23 @@ function makeDiff(path: string, before: string, after: string): string {
   if (added.length > cap) out.push(`… (${added.length - cap} more added lines not shown)`);
   if (removed.length === 0 && added.length === 0) out.push("(no textual line change)");
   return out.join("\n");
+}
+
+function leftOutLine(path: string): string {
+  const files = dataFiles(path, { checks: false, keywords: [] });
+  return files.length ? ` Records and documents are left out: ${files.slice(0, 20).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}.` : "";
+}
+
+/** Runs a command with the job's scratch folder, and records what it left there. */
+async function inScratch<T>(ctx: ToolContext, run: (scratch: string | undefined) => Promise<T>): Promise<T> {
+  const scratch = ctx.scratch?.dir();
+  if (!scratch) return run(undefined);
+  ctx.scratch?.before();
+  try {
+    return await run(scratch);
+  } finally {
+    ctx.scratch?.after();
+  }
 }
 
 function skipDir(name: string): boolean {
@@ -468,7 +508,7 @@ const COMMON_CAPS = {
   patch: "Replace one exact string in a file. Arguments: { path, oldString, newString }.",
   editLines: "Replace lines startLine to endLine of a file (1-based, inclusive) with replacement text. Pass the Range hash from fs_read_range as expectedHash to refuse the edit if those lines changed. A .mjs .js .cjs .ts .tsx or .mts edit is syntax-checked afterwards and the result is reported. Arguments: { path, startLine, endLine, replacement, expectedHash? }.",
   write: "Write a whole file. A full path outside the workspace works too; the owner is asked first. Arguments: { path, content }.",
-  command: "Run a shell command in the workspace. It sees the workspace, added folders and installed programs, and can change the workspace only. Set reach to \"computer\" to also look at the owner's other files, or to \"services\" to use the printer (the owner is asked every time). The desktop, Docker and system services are out of reach: give the owner the command. Each command has its own private network: start a server and check it in the same command. For a step that needs sudo, give the owner the exact command to run. Arguments: { command: string, timeoutMs?: number, reach?: computer|services }.",
+  command: "Run a shell command in the workspace. It sees the workspace, added folders and installed programs, and can change the workspace only. Set reach to \"computer\" to also look at the owner's other files, or to \"services\" to use the printer (the owner is asked every time). The desktop, Docker and system services are out of reach: give the owner the command. Each command has its own private network: start a server and check it in the same command. For a step that needs sudo, give the owner the exact command to run. Put test copies, builds and scratch files in $TMPDIR, never in the project, home folder or Desktop; Faraday removes them when the job is done. Arguments: { command: string, timeoutMs?: number, reach?: computer|services }.",
   check: "Run a check command and record pass or fail. Arguments: { command?: string, name?: string }.",
   webFetch: "Read a public http(s) page (HTML, text or PDF) as untrusted reference text. Redirects are followed and each one is checked. A long page comes in parts of 20,000 characters: pass \"part\" (a number from 1) to read the next one. Pass \"find\" (a word) to get the text around its first matches and their part numbers. Arguments: { url: string, part?: number, find?: string }.",
   memorySearch: "Search memory. Arguments: { query: string }.",
@@ -491,14 +531,33 @@ const NO_CONNECTION = /ECONNREFUSED|Connection refused|Failed to connect to (loc
 
 const NO_NETWORK = /Could not resolve|EAI_AGAIN|ENOTFOUND|ENETUNREACH|Network is unreachable|Temporary failure in name resolution|Name or service not known/i;
 
+/** A package install with no network often just waits until its time is up, and prints nothing that says why. */
+const INSTALLS = /\b(npm|pnpm|yarn|pip3?|cargo|apt(-get)?)\b[^|;&]*\b(install|add|ci)\b|\b(npm|pnpm)\s+i(?![-\w])/;
+
+const ASK_FOR_NETWORK = "Ordinary commands have no network: to run this with it, use run_background with network: true (the owner is asked first), then read its output with the process tool.";
+
 /** An ordinary command has no network. Says, once it has failed for that, how to ask for it. */
-export function networkHint(output: string, exitCode: number | null): string | null {
-  if (exitCode === 0 || !NO_NETWORK.test(output)) return null;
-  return "Ordinary commands have no network: to run this with it, use run_background with network: true (the owner is asked first), then read its output with the process tool.";
+export function networkHint(output: string, exitCode: number | null, stuckCommand?: string): string | null {
+  if (exitCode === 0 || !(NO_NETWORK.test(output) || (stuckCommand !== undefined && INSTALLS.test(stuckCommand)))) return null;
+  return ASK_FOR_NETWORK;
+}
+
+/** The shell's own words for a cd that failed, from dash and from bash. */
+const FAILED_CD = /^(?:\/bin\/)?(?:ba)?sh: (?:line )?\d+: cd: (?:can't cd to (.+)|(.+): No such file or directory)$/gm;
+
+/** A model can make up a folder to cd into, and then try one guess after another. */
+function missingFolder(output: string, root: string): string | null {
+  for (const match of output.matchAll(FAILED_CD)) {
+    const folder = match[1] ?? match[2];
+    if (!existsSync(resolve(root, folder))) return `The folder ${folder} does not exist. The project folder is ${root}, and every command starts there, so leave out the cd or use a folder inside it.`;
+  }
+  return null;
 }
 
 /** What to tell the model when a command failed because of what it can reach, not because of the work. */
 function commandHint(command: string, output: string, ctx: ToolContext, reach: CommandReach): string | null {
+  const nowhere = missingFolder(output, ctx.workspace.path);
+  if (nowhere) return nowhere;
   if (NO_CONNECTION.test(output)) {
     return "Each command has its own private network, so it cannot reach a server started by another command or with run_background. Start the server and check it in the same command, for example: npm start & sleep 2; curl -s http://127.0.0.1:3000/ ; kill %1";
   }
@@ -775,9 +834,16 @@ function toolList(): ToolDefinition[] {
         // Opening PDF, Word and Excel files takes longer than reading text, so a search opens only so many.
         const opened = { office: 0, pdf: 0 };
         const unopened: string[] = [];
+        // Read once for the whole search, not for every file.
+        const reach = ctx.reach?.current();
         for (const file of files) {
           const rel = shownPath(ctx.workspace.path, file);
           if (isProtectedRead(rel)) continue;
+          // A file written from the owner's own things is not searched for a model that runs online.
+          const held = reach?.held?.has(realTarget(file)) === true;
+          if (held && !reach!.local) continue;
+          const before = matches.length;
+          const sawHeld = () => void (held && matches.length > before && ctx.reach!.personal.note(HELD_NOTE));
           const office = officeKind(file);
           if (office) {
             const lines = await searchable(file, office, opened);
@@ -786,6 +852,7 @@ function toolList(): ToolDefinition[] {
               if (matches.length >= 60) break;
               if (line.toLowerCase().includes(query)) matches.push(`${rel}: ${hideSecrets(line).slice(0, 220)}`);
             }
+            sawHeld();
             if (matches.length >= 60) break;
             continue;
           }
@@ -803,6 +870,7 @@ function toolList(): ToolDefinition[] {
               if (matches.length >= 60) break;
             }
           }
+          sawHeld();
           if (matches.length >= 60) break;
         }
         // Said first, so that "no matches" is never read as "not there".
@@ -984,6 +1052,8 @@ function toolList(): ToolDefinition[] {
         const rel = textArg(args, "path");
         const content = textArg(args, "content");
         const full = toolPath(ctx.workspace.path, rel, "write", ctx.reach);
+        const stray = ctx.stray?.(full);
+        if (stray) throw new Error(stray);
         const existed = !ctx.createOnly && existsSync(full);
         if (existed) refuseNonUtf8(full, rel);
         const before = existed ? await readFile(full, "utf8") : null;
@@ -1024,20 +1094,27 @@ function toolList(): ToolDefinition[] {
           reversible: false,
           risk: "high",
           ownerAct: false,
-          args: { command },
+          args: { command, ...(commandView(args) !== "project" ? { reach: commandView(args) } : {}) },
         };
       },
       async run(args, ctx) {
         const command = textArg(args, "command");
         const timeoutMs = Math.max(1000, Math.min(120_000, numericArg(args, "timeoutMs", 30_000)));
         const reach = commandAccess(ctx.workspace.path, args, ctx.reach);
-        const result = await runCommand({
+        if (ctx.offline?.has(command)) {
+          return { ok: false, output: `Not run again: this exact command already failed here for want of a network. ${ASK_FOR_NETWORK} Do not send it again as it is. If you cannot use run_background, stop and report that.` };
+        }
+        const stuck = ctx.timeouts?.get(command);
+        if (stuck && stuck.count >= 2 && timeoutMs <= stuck.limit) {
+          return { ok: false, output: `Not run again: this exact command has timed out ${stuck.count} times in this run. Stop retrying it and report to the owner that it does not finish.` };
+        }
+        const result = await inScratch(ctx, (scratch) => runCommand({
           workspaceRoot: ctx.workspace.path,
           command,
           timeoutMs,
           network: false,
-          reach,
-        });
+          reach: { ...reach, lock: ctx.lock, scratch },
+        }));
         const output = [
           `$ ${command}`,
           `exit ${result.exitCode ?? "null"}${result.timedOut ? " (timed out)" : ""} · ${result.durationMs} ms · sandboxed`,
@@ -1047,9 +1124,16 @@ function toolList(): ToolDefinition[] {
         ]
           .filter(Boolean)
           .join("\n");
+        const offline = networkHint(output, result.exitCode, result.timedOut ? command : undefined);
+        if (offline) ctx.offline?.add(command);
+        const late = result.timedOut ? { count: (stuck?.count ?? 0) + 1, limit: Math.max(stuck?.limit ?? 0, timeoutMs) } : null;
+        if (late) ctx.timeouts?.set(command, late);
+        else ctx.timeouts?.delete(command);
+        const hung = late && late.count >= 2 ? "This command has now timed out twice. Do not run it again: stop retrying it and report to the owner that it does not finish." : null;
         return {
           ok: result.exitCode === 0 && !result.timedOut,
-          output: keepOutput(ctx.outputs, output, result.exitCode === 0 ? null : networkHint(output, result.exitCode) ?? commandHint(command, output, ctx, reach)),
+          ...(offline ? { needsNetwork: command } : {}),
+          output: keepOutput(ctx.outputs, output, hung ?? (result.exitCode === 0 ? null : offline ?? commandHint(command, output, ctx, reach))),
           check: {
             name: "command",
             command,
@@ -1082,13 +1166,13 @@ function toolList(): ToolDefinition[] {
       async run(args, ctx) {
         const command = optText(args, "command") ?? defaultCheckCommand(ctx.workspace.path);
         const name = optText(args, "name") ?? "check";
-        const result = await runCommand({
+        const result = await inScratch(ctx, (scratch) => runCommand({
           workspaceRoot: ctx.workspace.path,
           command,
           timeoutMs: 60_000,
           network: false,
-          reach: commandReach((ctx.reach ?? strictReach()).current(), "project"),
-        });
+          reach: { ...commandReach((ctx.reach ?? strictReach()).current(), "project"), lock: ctx.lock, scratch },
+        }));
         const passed = result.exitCode === 0 && !result.timedOut;
         const output = [
           `$ ${command}`,
@@ -1144,7 +1228,9 @@ function toolList(): ToolDefinition[] {
     },
     ...rememberTools({ search: COMMON_CAPS.memorySearch, add: COMMON_CAPS.memoryAdd }),
     watchTool,
+    missionTool,
     chatSearchTool,
+    make3dModelTool,
     ...mailTools(),
     {
       name: "mail_draft",
@@ -1224,12 +1310,12 @@ function toolList(): ToolDefinition[] {
         const helperId = optText(args, "helperId") ?? "";
         const prompt = optText(args, "prompt") ?? "";
         const mode = optText(args, "mode") ?? "review";
-        const seen = helperId === "claude" || helperId === "agy" ? "a throwaway copy of that folder and nothing else of yours, if the sandbox works here" : "a throwaway copy of that folder, and it can also read other files on this computer";
+        const seen = isShutIn(helperId) ? "a throwaway copy of that folder and nothing else of yours, if the sandbox works here" : "a throwaway copy of that folder, and it can also read other files on this computer";
         return {
           kind: "network",
           tool: "delegate",
           summary: `Hand ${mode} work to external helper ${helperId}`,
-          preview: { kind: "text", body: `Helper: ${helperId}\nMode: ${mode}\nFolder: ${ctx.workspace.path}\nIt gets ${seen}. The text below and the files it reads go online, and it uses your plan's limits.\n\n${clampText(prompt, 1200)}` },
+          preview: { kind: "text", body: `Helper: ${helperId}\nMode: ${mode}\nFolder: ${ctx.workspace.path}\nIt gets ${seen}.${leftOutLine(ctx.workspace.path)} The text below and the files it reads go online, and it uses your plan's limits.\n\n${clampText(prompt, 1200)}` },
           effects: { hosts: [helperId], onlyOnce: true },
           dataClasses: ["helper prompt"],
           reversible: mode !== "build",
@@ -1393,7 +1479,7 @@ function toolList(): ToolDefinition[] {
         const question = textArg(args, "question");
         const options = Array.isArray(args.options) ? args.options.filter((entry): entry is string => typeof entry === "string") : undefined;
         const answer = await ctx.callbacks.askOwner(question, options && options.length > 0 ? options : undefined);
-        return { ok: true, output: `Owner answered: ${answer}` };
+        return { ok: true, output: answer === NOBODY_ANSWERED ? answer : `Owner answered: ${answer}` };
       },
     },
     {
@@ -1467,7 +1553,13 @@ function toolList(): ToolDefinition[] {
       async run(args, ctx) {
         const path = optText(args, "path");
         const staged = args.staged === true;
-        return { ok: true, output: clampText(await ctx.callbacks.gitInfo("diff", path, staged), 30_000) };
+        const diff = await ctx.callbacks.gitInfo("diff", path, staged);
+        const reach = ctx.reach?.current();
+        if (namesHeld(ctx.workspace.path, diff, reach?.held)) {
+          if (!reach!.local) return { ok: false, output: "These changes include a file written from the owner's own files, which only models on this computer are shown. Name another path." };
+          ctx.reach!.personal.note(HELD_NOTE);
+        }
+        return { ok: true, output: clampText(diff, 30_000) };
       },
     },
     {
